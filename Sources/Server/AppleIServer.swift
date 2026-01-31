@@ -2,109 +2,126 @@ import NIO
 import NIOHTTP1
 import Foundation
 
-actor AppleIServer {
+class AppleIServer {
     let port: Int
-    let modelManager = ModelManager()
+    let group: MultiThreadedEventLoopGroup
+    let engine: InferenceEngine
 
-    init(port: Int = 11007) {
+    init(port: Int = 11007, modelPath: String? = nil) throws {
         self.port = port
+        self.group = MultiThreadedEventLoopGroup(numberOfThreads: 4)
+
+        let path = modelPath ?? "/Users/denn/ML/glm-4.7-flash-4bit"
+        self.engine = InferenceEngine(modelPath: path)
     }
 
     func start() async throws {
-        let group = MultiThreadedEventLoopGroup(numberOfThreads: 4)
+        print("Loading model...")
+        try await engine.loadModel()
+        print("Model loaded. Starting HTTP server...")
+
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 256)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .childChannelInitializer { channel in
-                channel.pipeline.addHTTPServerHandlers().flatMap {
-                    channel.pipeline.addHandler(AppleIHTTPHandler(modelManager: self.modelManager))
+                channel.pipeline.configureHTTPServerPipeline().flatMap {
+                    channel.pipeline.addHandler(HTTPHandler(engine: self.engine))
                 }
             }
 
-        let channel = try await bootstrap.bind(host: "127.0.0.1", port: port).get()
-        print("Server listening at http://127.0.0.1:\(port)")
+        let channel = try await bootstrap.bind(host: "127.0.0.1", port: self.port).get()
+        print("Server ready on http://127.0.0.1:\(self.port)")
         try await channel.closeFuture.get()
     }
 }
 
-class AppleIHTTPHandler: ChannelInboundHandler {
+class HTTPHandler: ChannelInboundHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
 
-    let modelManager: ModelManager
     var request: HTTPRequestHead?
-    var body: ByteBuffer?
+    var requestBody: ByteBuffer?
+    let engine: InferenceEngine
 
-    init(modelManager: ModelManager) {
-        self.modelManager = modelManager
+    init(engine: InferenceEngine) {
+        self.engine = engine
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        let part = self.unwrapInboundIn(data)
+        let part = unwrapInboundIn(data)
 
         switch part {
         case .head(let head):
-            self.request = head
-
-        case .body(var buffer):
-            if self.body == nil {
-                self.body = buffer
-            } else {
-                self.body?.writeBuffer(&buffer)
-            }
-
+            request = head
+            requestBody = nil
+        case .body(let buffer):
+            var body = requestBody ?? context.channel.allocator.buffer(capacity: 0)
+            body.writeBuffer(&buffer)
+            requestBody = body
         case .end:
             handleRequest(context: context)
         }
     }
 
     private func handleRequest(context: ChannelHandlerContext) {
-        guard let request = request else { return }
+        guard let req = request else { return }
 
-        // Route: POST /api/generate
-        if request.uri == "/api/generate" && request.method == .POST {
-            handleGenerate(context: context)
+        switch (req.method, req.uri) {
+        case (.GET, "/health"):
+            sendJSON(context, #"{"status":"ok"}"#)
+
+        case (.POST, "/api/generate"):
+            Task {
+                do {
+                    let response = try await handleGenerate(request: req)
+                    self.sendJSON(context, response)
+                } catch {
+                    self.sendJSON(context, #"{"error":"\(error)"}"#, status: .badRequest)
+                }
+            }
+
+        case (.GET, "/api/tags"):
+            let models = ModelManager.availableModels()
+            let modelList = models.map { #"{"name":"\#($0)","modified_at":"2025-01-31T00:00:00Z","size":0,"digest":""}"# }
+            let json = #"{"models":[\#(modelList.joined(separator: ","))]}"#
+            sendJSON(context, json)
+
+        default:
+            sendJSON(context, #"{"error":"not found"}"#, status: .notFound)
         }
-        // Route: GET /health
-        else if request.uri == "/health" && request.method == .GET {
-            handleHealth(context: context)
+    }
+
+    private func handleGenerate(request: HTTPRequestHead) async throws -> String {
+        guard let body = requestBody,
+              let bodyString = String(buffer: body),
+              let json = try? JSONSerialization.jsonObject(with: bodyString.data(using: .utf8)!) as? [String: Any] else {
+            return #"{"error":"invalid request"}"#
         }
-        // Route: GET /v1/models
-        else if request.uri == "/v1/models" && request.method == .GET {
-            handleModels(context: context)
-        }
+
+        let prompt = json["prompt"] as? String ?? ""
+        let maxTokens = json["stream"] as? Bool == true ? 128 : 256
+
+        let response = try await engine.generate(
+            prompt: prompt,
+            maxTokens: maxTokens,
+            temperature: 0.7
+        )
+
+        return #"{"response":"\#(response.replacingOccurrences(of: "\"", with: "\\\""))","done":true}"#
     }
 
-    private func handleGenerate(context: ChannelHandlerContext) {
-        // Parse JSON: {"model": "...", "prompt": "...", "stream": false}
-        // Call modelManager.run()
-        // Return JSON response
-        let response = "{ \"response\": \"Hello\" }"
-        sendResponse(context: context, body: response)
-    }
+    private func sendJSON(_ context: ChannelHandlerContext, _ json: String, status: HTTPResponseStatus = .ok) {
+        var headers = HTTPHeaders()
+        headers.add(name: "content-type", value: "application/json")
+        headers.add(name: "content-length", value: String(json.utf8.count))
 
-    private func handleHealth(context: ChannelHandlerContext) {
-        let response = "{ \"status\": \"ok\" }"
-        sendResponse(context: context, body: response)
-    }
+        let head = HTTPResponseHead(version: .http1_1, status: status, headers: headers)
+        context.write(wrapOutboundOut(.head(head)), promise: nil)
 
-    private func handleModels(context: ChannelHandlerContext) {
-        let models = try? modelManager.list()
-        let response = "{ \"models\": \(models ?? []) }"
-        sendResponse(context: context, body: response)
-    }
-
-    private func sendResponse(context: ChannelHandlerContext, body: String) {
-        var response = HTTPResponseHead(version: .http1_1, status: .ok)
-        response.headers.add(name: "content-type", value: "application/json")
-        response.headers.add(name: "content-length", value: String(body.utf8.count))
-
-        context.write(self.wrapOutboundOut(.head(response)), promise: nil)
-
-        var buffer = context.channel.allocator.buffer(capacity: body.utf8.count)
-        buffer.writeString(body)
-        context.write(self.wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
-        context.write(self.wrapOutboundOut(.end(nil)), promise: nil)
+        var buffer = context.channel.allocator.buffer(capacity: json.utf8.count)
+        buffer.writeString(json)
+        context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+        context.write(wrapOutboundOut(.end(nil)), promise: nil)
         context.flush()
     }
 }

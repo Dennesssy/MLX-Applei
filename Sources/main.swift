@@ -1,24 +1,69 @@
 import ArgumentParser
-import MLXLLM
+import NIO
 import Foundation
 
 @main
-struct AppleiCLI: AsyncParsableCommand {
+struct Applei: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Ollama-like MLx inference server for Apple Silicon",
-        subcommands: [RunCommand.self, ListCommand.self, ServeCommand.self],
-        defaultSubcommand: RunCommand.self
+        abstract: "AppleI: Ollama-like MLx inference server for macOS",
+        version: "0.1.0",
+        subcommands: [ServeCommand.self, RunCommand.self, ListCommand.self]
     )
+}
+
+struct ServeCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "serve")
+
+    @Option(name: .shortAndLong, help: "Port to listen on")
+    var port: Int = 11007
+
+    mutating func run() async throws {
+        let server = try AppleIServer(port: port)
+        print("Starting AppleI server on http://localhost:\(port)")
+        try await server.start()
+    }
 }
 
 struct RunCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(commandName: "run")
-    @Argument var modelName: String
-    @Argument var prompt: String?
+
+    @Argument(help: "Model name (e.g., glm-flash)")
+    var model: String
+
+    @Argument(parsing: .remaining, help: "Prompt text")
+    var prompt: [String]
+
+    @Option(name: .shortAndLong, help: "Maximum tokens to generate")
+    var maxTokens: Int = 256
+
+    @Option(name: .shortAndLong, help: "Temperature for sampling")
+    var temperature: Float = 0.7
 
     mutating func run() async throws {
-        let modelManager = ModelManager()
-        try await modelManager.run(modelName, prompt: prompt ?? "")
+        let fullPrompt = prompt.joined(separator: " ")
+
+        guard let modelPath = ModelManager.resolvePath(for: model) else {
+            print("Error: Model '\(model)' not found")
+            throw ExitCode.failure
+        }
+
+        let engine = InferenceEngine(modelPath: modelPath)
+
+        print("Loading model from \(modelPath)...")
+        try await engine.loadModel()
+        print("Model loaded. Generating response...\n")
+
+        do {
+            let response = try await engine.generate(
+                prompt: fullPrompt,
+                maxTokens: maxTokens,
+                temperature: temperature
+            )
+            print(response)
+        } catch {
+            print("Error: \(error)")
+            throw ExitCode.failure
+        }
     }
 }
 
@@ -26,18 +71,14 @@ struct ListCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(commandName: "list")
 
     mutating func run() throws {
-        let models = try ModelManager().list()
+        let models = ModelManager.availableModels()
+        print("Available models:")
         for model in models {
-            print(model)
+            if let info = ModelManager.modelInfo(for: model) {
+                print("- \(model) (\(info.type), \(info.path))")
+            } else {
+                print("- \(model)")
+            }
         }
-    }
-}
-
-struct ServeCommand: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "serve")
-    @Option var port: Int = 11007
-
-    mutating func run() async throws {
-        print("Server mode not yet implemented")
     }
 }
