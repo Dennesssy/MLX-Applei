@@ -1,13 +1,21 @@
 ⏺ AppleI Development Strategy
 
 ## Core Approach
-Start with minimal Package.swift + test model loading first, then build incrementally.
+**Build our own API layer** on top of MLx-Swift, not adapting to mlx-swift-lm's high-level API.
 
-## Why This Approach
-- ✅ Verify model compatibility before building CLI/HTTP
-- ✅ Quick feedback loop (30 mins to first test)
-- ✅ No wasted work on routes if loading fails
-- ✅ Add features incrementally after core works
+Why:
+- ✅ Full control over architecture (matches Ollama 1:1)
+- ✅ Can load safetensors files directly
+- ✅ Direct MLx C++ inference calls
+- ✅ SwiftNIO HTTP server as primary interface
+- ✅ CLI commands as thin wrappers around HTTP API
+
+Correct stack:
+- **HTTP API**: SwiftNIO (primary interface)
+- **Model Loading**: Direct safetensors loading + MLx bindings
+- **Inference**: MLx-Swift C++ layer
+- **CLI**: ArgumentParser calling HTTP API
+- **NOT**: mlx-swift-lm's ChatSession/ChatTemplate
 
 ## Incremental Steps
 
