@@ -2,7 +2,7 @@ import MLXLLM
 import MLXLMCommon
 import Foundation
 
-/// Manages model loading and inference using mlx-swift-lm's ModelFactory
+/// Manages model loading and inference using mlx-swift-lm
 actor InferenceEngine {
     private var modelContainer: ModelContainer?
     private let modelPath: String
@@ -11,10 +11,10 @@ actor InferenceEngine {
         self.modelPath = modelPath
     }
 
-    /// Load the model from disk using ModelFactory.shared
+    /// Load the model from disk using LLMModelFactory
     func loadModel() async throws {
         let config = ModelConfiguration(directory: URL(fileURLWithPath: modelPath))
-        self.modelContainer = try await MLXLMCommon.ModelFactory.shared.loadContainer(configuration: config)
+        self.modelContainer = try await MLXLLM.LLMModelFactory.shared.loadContainer(configuration: config)
     }
 
     /// Generate text given a prompt
@@ -23,23 +23,24 @@ actor InferenceEngine {
             throw InferenceError.modelNotLoaded
         }
 
-        var result = ""
+        // Prepare input
+        let userInput = UserInput(prompt: prompt)
+        let input = try await container.prepare(input: userInput)
 
-        try await container.perform { context in
-            let input = UserInput(prompt: prompt)
+        // Set parameters
+        var parameters = GenerateParameters(temperature: temperature)
+        parameters.maxTokens = maxTokens
 
-            // Use the generate function with a callback to collect tokens
-            try await MLXLMCommon.generate(
-                input: input,
-                context: context,
-                maxTokens: maxTokens,
-                temperature: temperature
-            ) { token in
-                result += token
+        // Generate via AsyncStream
+        let stream = try await container.generate(input: input, parameters: parameters)
+
+        var fullText = ""
+        for await generation in stream {
+            if case .chunk(let text) = generation {
+                fullText += text
             }
         }
-
-        return result
+        return fullText
     }
 
     /// Stream generated tokens one by one
@@ -53,17 +54,17 @@ actor InferenceEngine {
             throw InferenceError.modelNotLoaded
         }
 
-        try await container.perform { context in
-            let input = UserInput(prompt: prompt)
+        let userInput = UserInput(prompt: prompt)
+        let input = try await container.prepare(input: userInput)
 
-            // Use the generate function with streaming callback
-            try await MLXLMCommon.generate(
-                input: input,
-                context: context,
-                maxTokens: maxTokens,
-                temperature: temperature
-            ) { token in
-                await onToken(token)
+        var parameters = GenerateParameters(temperature: temperature)
+        parameters.maxTokens = maxTokens
+
+        let stream = try await container.generate(input: input, parameters: parameters)
+
+        for await generation in stream {
+            if case .chunk(let text) = generation {
+                await onToken(text)
             }
         }
     }

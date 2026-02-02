@@ -17,9 +17,16 @@ struct ServeCommand: AsyncParsableCommand {
     @Option(name: .shortAndLong, help: "Port to listen on")
     var port: Int = 11007
 
+    @Option(name: .shortAndLong, help: "Model to load (e.g., llama, glm-flash)")
+    var model: String = "llama"
+
     mutating func run() async throws {
-        let server = try AppleIServer(port: port)
-        print("Starting AppleI server on http://localhost:\(port)")
+        guard let modelPath = ModelManager.resolvePath(for: model) else {
+            print("Error: Model '\(model)' not found")
+            throw ExitCode.failure
+        }
+        let server = try AppleIServer(port: port, modelPath: modelPath, modelName: model)
+        print("Starting AppleI server with model '\(model)' on http://localhost:\(port)")
         try await server.start()
     }
 }
@@ -50,8 +57,10 @@ struct RunCommand: AsyncParsableCommand {
         let engine = InferenceEngine(modelPath: modelPath)
 
         print("Loading model from \(modelPath)...")
+        fflush(stdout)
         try await engine.loadModel()
-        print("Model loaded. Generating response...\n")
+        print("Model loaded. Generating response...")
+        fflush(stdout)
 
         do {
             let response = try await engine.generate(

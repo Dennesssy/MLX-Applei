@@ -6,7 +6,9 @@ struct ModelManager {
         .appendingPathComponent(".applei/models.json")
 
     private static let modelAliases: [String: String] = [
-        "glm-flash": "/Users/denn/ML/glm-4.7-flash-4bit"
+        "glm-flash": "/Users/denn/ML/glm-4.7-flash-4bit",
+        "llama": "/Users/denn/ML/llama-3.2-1b-4bit",
+        "llama-1b": "/Users/denn/ML/llama-3.2-1b-4bit"
     ]
 
     /// Resolve a model name to its full path

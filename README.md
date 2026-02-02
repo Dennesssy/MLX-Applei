@@ -119,16 +119,20 @@ POST /api/ps
 ### From Source
 
 ```bash
-cd /Users/denn/ML/iApplei
-swift build -c release
-sudo cp .build/release/applei /usr/local/bin/
+git clone https://github.com/dennisk1/AppleI.git
+cd AppleI
+
+# Build with xcodebuild (required for Metal shader compilation)
+xcodebuild -scheme applei -destination 'platform=macOS' build
+
+# The binary will be in:
+# ~/Library/Developer/Xcode/DerivedData/AppleI-*/Build/Products/Debug/applei
 ```
 
 ### Requirements
-- macOS 13+ (Ventura or later)
-- Apple Silicon Mac (M1, M2, M3, etc.)
-- Swift 5.9 or later
-- ~300MB disk for binary
+- macOS 14+ (Sonoma or later)
+- Apple Silicon Mac (M1, M2, M3, M4)
+- Xcode 15.0+ (for building)
 - ~16GB RAM for models
 
 ## Configuration
@@ -263,11 +267,32 @@ MIT - See LICENSE file
 - [Swift](https://swift.org/) - Language & tools
 - [Apple Silicon](https://support.apple.com/en-us/HT211238) - Hardware
 
+## Supported Models
+
+| Model | Alias | Status | Notes |
+|-------|-------|--------|-------|
+| Llama 3.2 1B 4-bit | `llama` | Fast | Recommended for testing |
+| GLM-4.7 Flash 4-bit | `glm-flash` | Slow | MoE architecture, ~3min/token |
+
+### Adding Models
+
+Download MLX-compatible models from HuggingFace (safetensors format) and register in `Sources/Core/ModelManager.swift`.
+
 ## Status
 
-**Current**: Phase 1 (MVP) - In Development
-**Target Release**: February 2026
-**Model Support**: GLM-4, with roadmap for Llama, Mistral, etc.
+**Current**: Phase 1 (MVP) - Core functionality working
+**Model Support**: Llama 3.2, GLM-4 MoE Lite
+
+### What Works
+- HTTP server with Ollama-compatible `/api/generate` and `/api/tags`
+- CLI run command for direct inference
+- Model listing and path resolution
+- Streaming token generation
+
+### Known Limitations
+- GLM-4 MoE models are very slow due to architecture complexity
+- Metal shaders require xcodebuild (not swift build)
+- No model download/pull functionality yet
 
 ---
 
