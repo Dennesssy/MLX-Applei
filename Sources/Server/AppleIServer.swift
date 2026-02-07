@@ -1,33 +1,29 @@
 @preconcurrency import NIO
 @preconcurrency import NIOHTTP1
+import MLXLMCommon
 import Foundation
 
-class AppleIServer {
+/// HTTP server that lazily loads models on demand (Ollama-style lifecycle)
+class AppleIServer: @unchecked Sendable {
     let port: Int
     let group: MultiThreadedEventLoopGroup
-    let engine: InferenceEngine
-    let modelName: String
 
-    init(port: Int = 11007, modelPath: String? = nil, modelName: String = "llama") throws {
+    /// Currently loaded engines, keyed by model name
+    private var engines: [String: InferenceEngine] = [:]
+
+    init(port: Int = 11007) throws {
         self.port = port
-        self.group = MultiThreadedEventLoopGroup(numberOfThreads: 4)
-        self.modelName = modelName
-
-        let path = modelPath ?? "/Users/denn/ML/llama-3.2-1b-4bit"
-        self.engine = InferenceEngine(modelPath: path)
+        self.group = MultiThreadedEventLoopGroup(numberOfThreads: System.coreCount)
     }
 
     func start() async throws {
-        print("Loading model...")
-        try await engine.loadModel()
-        print("Model loaded. Starting HTTP server...")
-
+        let server = self
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 256)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .childChannelInitializer { channel in
                 channel.pipeline.configureHTTPServerPipeline().flatMap {
-                    channel.pipeline.addHandler(HTTPHandler(engine: self.engine, modelName: self.modelName))
+                    channel.pipeline.addHandler(HTTPHandler(server: server))
                 }
             }
 
@@ -35,31 +31,55 @@ class AppleIServer {
         print("Server ready on http://127.0.0.1:\(self.port)")
         try await channel.closeFuture.get()
     }
+
+    /// Get or create an engine for the given model name. Loads lazily.
+    func engine(for modelName: String) async throws -> InferenceEngine {
+        if let existing = engines[modelName], await existing.isLoaded() {
+            return existing
+        }
+        guard let path = ModelManager.resolvePath(for: modelName) else {
+            throw ServerError.modelNotFound(modelName)
+        }
+        let engine = InferenceEngine(modelPath: path, modelName: modelName)
+        try await engine.loadModel()
+        engines[modelName] = engine
+        return engine
+    }
+
+    /// List currently loaded models
+    func loadedModels() -> [String] {
+        Array(engines.keys)
+    }
 }
 
-class HTTPHandler: ChannelInboundHandler {
+enum ServerError: Error, LocalizedError {
+    case modelNotFound(String)
+    case invalidRequest(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .modelNotFound(let name): return "Model '\(name)' not found"
+        case .invalidRequest(let reason): return "Invalid request: \(reason)"
+        }
+    }
+}
+
+// MARK: - HTTP Handler
+
+class HTTPHandler: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
 
     var request: HTTPRequestHead?
     var requestBody: ByteBuffer?
-    let engine: InferenceEngine
-    let modelName: String
+    let server: AppleIServer
 
-    init(engine: InferenceEngine, modelName: String) {
-        self.engine = engine
-        self.modelName = modelName
-    }
-
-    private func iso8601Timestamp() -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: Date())
+    init(server: AppleIServer) {
+        self.server = server
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let part = unwrapInboundIn(data)
-
         switch part {
         case .head(let head):
             request = head
@@ -70,77 +90,372 @@ class HTTPHandler: ChannelInboundHandler {
             body.writeBuffer(&mutableBuffer)
             requestBody = body
         case .end:
-            handleRequest(context: context)
+            dispatch(context: context)
         }
     }
 
-    private func handleRequest(context: ChannelHandlerContext) {
+    // MARK: - Route Dispatch
+
+    private func dispatch(context: ChannelHandlerContext) {
         guard let req = request else { return }
 
         switch (req.method, req.uri) {
         case (.GET, "/health"):
-            sendJSON(context, #"{"status":"ok"}"#)
+            sendJSON(context, data: try? jsonEncoder.encode(["status": "ok"]))
 
         case (.POST, "/api/generate"):
-            let body = requestBody
-            Task {
-                do {
-                    let response = try await self.handleGenerate(body: body)
-                    context.eventLoop.execute {
-                        self.sendJSON(context, response)
-                    }
-                } catch {
-                    context.eventLoop.execute {
-                        self.sendJSON(context, #"{"error":"\(error)"}"#, status: .badRequest)
-                    }
-                }
-            }
+            handleGenerate(context: context)
+
+        case (.POST, "/api/chat"):
+            handleChat(context: context)
 
         case (.GET, "/api/tags"):
-            let models = ModelManager.availableModels()
-            let modelList = models.map { #"{"name":"\#($0)","model":"\#($0)","modified_at":"\#(iso8601Timestamp())","size":0,"digest":"","details":{"format":"safetensors","family":"llama","parameter_size":"1B","quantization_level":"4bit"}}"# }
-            let json = #"{"models":[\#(modelList.joined(separator: ","))]}"#
-            sendJSON(context, json)
+            handleTags(context: context)
+
+        case (.POST, "/api/show"):
+            handleShow(context: context)
+
+        case (.GET, "/api/ps"):
+            handlePs(context: context)
+
+        case (.GET, "/api/version"):
+            sendJSON(context, data: try? jsonEncoder.encode(["version": "0.1.0"]))
 
         default:
-            sendJSON(context, #"{"error":"not found"}"#, status: .notFound)
+            sendError(context, status: .notFound, message: "not found")
         }
     }
 
-    private func handleGenerate(body: ByteBuffer?) async throws -> String {
-        guard let body = body else {
-            return #"{"error":"invalid request"}"#
-        }
-        let bodyString = String(buffer: body)
-        guard let json = try? JSONSerialization.jsonObject(with: Data(bodyString.utf8)) as? [String: Any] else {
-            return #"{"error":"invalid request"}"#
+    // MARK: - /api/generate (streaming)
+
+    private func handleGenerate(context: ChannelHandlerContext) {
+        guard let body = requestBody,
+              let req = decodeBody(GenerateRequest.self, from: body) else {
+            sendError(context, status: .badRequest, message: "invalid request body")
+            return
         }
 
-        let prompt = json["prompt"] as? String ?? ""
-        let maxTokens = json["stream"] as? Bool == true ? 128 : 256
+        let server = self.server
+        let wantsStream = req.stream ?? true
+        let modelName = req.model
+        let temperature = req.temperature ?? 0.6
+        let maxTokens = req.maxTokens ?? 256
 
-        let response = try await engine.generate(
-            prompt: prompt,
-            maxTokens: maxTokens,
-            temperature: 0.7
+        Task {
+            do {
+                let engine = try await server.engine(for: modelName)
+                let stream = try await engine.generateStream(
+                    prompt: req.prompt,
+                    maxTokens: maxTokens,
+                    temperature: temperature
+                )
+
+                if wantsStream {
+                    // Start chunked response
+                    context.eventLoop.execute {
+                        self.sendChunkedHead(context)
+                    }
+
+                    var evalCount = 0
+                    for await generation in stream {
+                        switch generation {
+                        case .chunk(let text):
+                            evalCount += 1
+                            let chunk = GenerateResponse(
+                                model: modelName,
+                                createdAt: ollamaTimestamp(),
+                                response: text,
+                                done: false
+                            )
+                            if let data = encodeChunk(chunk) {
+                                context.eventLoop.execute {
+                                    self.sendChunkedBody(context, data: data)
+                                }
+                            }
+                        case .info(let info):
+                            let final = GenerateResponse(
+                                model: modelName,
+                                createdAt: ollamaTimestamp(),
+                                response: "",
+                                done: true,
+                                totalDuration: Int64(info.promptTime * 1e9 + info.generateTime * 1e9),
+                                loadDuration: await engine.loadDurationNs,
+                                promptEvalCount: info.promptTokenCount,
+                                promptEvalDuration: Int64(info.promptTime * 1e9),
+                                evalCount: info.generationTokenCount,
+                                evalDuration: Int64(info.generateTime * 1e9)
+                            )
+                            if let data = encodeChunk(final) {
+                                context.eventLoop.execute {
+                                    self.sendChunkedBody(context, data: data)
+                                }
+                            }
+                        case .toolCall:
+                            break
+                        }
+                    }
+
+                    context.eventLoop.execute {
+                        self.sendChunkedEnd(context)
+                    }
+                } else {
+                    // Non-streaming: collect full response
+                    var fullText = ""
+                    var completionInfo: GenerateCompletionInfo?
+                    for await generation in stream {
+                        switch generation {
+                        case .chunk(let text): fullText += text
+                        case .info(let info): completionInfo = info
+                        case .toolCall: break
+                        }
+                    }
+
+                    let resp = GenerateResponse(
+                        model: modelName,
+                        createdAt: ollamaTimestamp(),
+                        response: fullText,
+                        done: true,
+                        totalDuration: completionInfo.map { Int64(($0.promptTime + $0.generateTime) * 1e9) },
+                        loadDuration: await engine.loadDurationNs,
+                        promptEvalCount: completionInfo?.promptTokenCount,
+                        promptEvalDuration: completionInfo.map { Int64($0.promptTime * 1e9) },
+                        evalCount: completionInfo?.generationTokenCount,
+                        evalDuration: completionInfo.map { Int64($0.generateTime * 1e9) }
+                    )
+                    let data = try? jsonEncoder.encode(resp)
+                    context.eventLoop.execute {
+                        self.sendJSON(context, data: data)
+                    }
+                }
+            } catch {
+                context.eventLoop.execute {
+                    self.sendError(context, status: .internalServerError, message: "\(error)")
+                }
+            }
+        }
+    }
+
+    // MARK: - /api/chat (streaming)
+
+    private func handleChat(context: ChannelHandlerContext) {
+        guard let body = requestBody,
+              let req = decodeBody(ChatRequest.self, from: body) else {
+            sendError(context, status: .badRequest, message: "invalid request body")
+            return
+        }
+
+        let server = self.server
+        let wantsStream = req.stream ?? true
+        let modelName = req.model
+        let temperature = req.temperature ?? 0.6
+        let maxTokens = req.maxTokens ?? 256
+
+        // Build the prompt from messages (use last user message)
+        let lastUserMessage = req.messages.last(where: { $0.role == "user" })?.content ?? ""
+
+        Task {
+            do {
+                let engine = try await server.engine(for: modelName)
+                let stream = try await engine.chatStream(
+                    prompt: lastUserMessage,
+                    temperature: temperature,
+                    maxTokens: maxTokens
+                )
+
+                if wantsStream {
+                    context.eventLoop.execute { self.sendChunkedHead(context) }
+
+                    for try await generation in stream {
+                        switch generation {
+                        case .chunk(let text):
+                            let chunk = ChatResponse(
+                                model: modelName,
+                                createdAt: ollamaTimestamp(),
+                                message: ChatMessage(role: "assistant", content: text),
+                                done: false
+                            )
+                            if let data = encodeChunk(chunk) {
+                                context.eventLoop.execute {
+                                    self.sendChunkedBody(context, data: data)
+                                }
+                            }
+                        case .info(let info):
+                            let final = ChatResponse(
+                                model: modelName,
+                                createdAt: ollamaTimestamp(),
+                                message: ChatMessage(role: "assistant", content: ""),
+                                done: true,
+                                totalDuration: Int64((info.promptTime + info.generateTime) * 1e9),
+                                loadDuration: await engine.loadDurationNs,
+                                promptEvalCount: info.promptTokenCount,
+                                promptEvalDuration: Int64(info.promptTime * 1e9),
+                                evalCount: info.generationTokenCount,
+                                evalDuration: Int64(info.generateTime * 1e9)
+                            )
+                            if let data = encodeChunk(final) {
+                                context.eventLoop.execute {
+                                    self.sendChunkedBody(context, data: data)
+                                }
+                            }
+                        case .toolCall:
+                            break
+                        }
+                    }
+
+                    context.eventLoop.execute { self.sendChunkedEnd(context) }
+                } else {
+                    var fullText = ""
+                    var completionInfo: GenerateCompletionInfo?
+                    for try await generation in stream {
+                        switch generation {
+                        case .chunk(let text): fullText += text
+                        case .info(let info): completionInfo = info
+                        case .toolCall: break
+                        }
+                    }
+
+                    let resp = ChatResponse(
+                        model: modelName,
+                        createdAt: ollamaTimestamp(),
+                        message: ChatMessage(role: "assistant", content: fullText),
+                        done: true,
+                        totalDuration: completionInfo.map { Int64(($0.promptTime + $0.generateTime) * 1e9) },
+                        loadDuration: await engine.loadDurationNs,
+                        promptEvalCount: completionInfo?.promptTokenCount,
+                        promptEvalDuration: completionInfo.map { Int64($0.promptTime * 1e9) },
+                        evalCount: completionInfo?.generationTokenCount,
+                        evalDuration: completionInfo.map { Int64($0.generateTime * 1e9) }
+                    )
+                    let data = try? jsonEncoder.encode(resp)
+                    context.eventLoop.execute {
+                        self.sendJSON(context, data: data)
+                    }
+                }
+            } catch {
+                context.eventLoop.execute {
+                    self.sendError(context, status: .internalServerError, message: "\(error)")
+                }
+            }
+        }
+    }
+
+    // MARK: - /api/tags
+
+    private func handleTags(context: ChannelHandlerContext) {
+        let registry = ModelManager.loadRegistry()
+        let tags = registry.map { ModelManager.toModelTag($0) }
+        let resp = TagsResponse(models: tags)
+        sendJSON(context, data: try? jsonEncoder.encode(resp))
+    }
+
+    // MARK: - /api/show
+
+    private func handleShow(context: ChannelHandlerContext) {
+        struct ShowRequest: Codable { let name: String }
+        guard let body = requestBody,
+              let req = decodeBody(ShowRequest.self, from: body) else {
+            sendError(context, status: .badRequest, message: "missing 'name' field")
+            return
+        }
+
+        guard let entry = ModelManager.modelInfo(for: req.name) else {
+            sendError(context, status: .notFound, message: "model '\(req.name)' not found")
+            return
+        }
+
+        let resp = ShowResponse(
+            name: entry.name,
+            modifiedAt: entry.modifiedAt,
+            size: entry.size,
+            digest: entry.digest,
+            details: ModelDetails(
+                format: entry.format,
+                family: entry.family,
+                parameterSize: entry.parameterSize,
+                quantizationLevel: entry.quantizationLevel
+            ),
+            modelfile: "FROM \(entry.path)",
+            parameters: "temperature 0.6"
         )
-
-        let timestamp = ISO8601DateFormatter().string(from: Date())
-        let escaped = response.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n")
-        return #"{"model":"llama","created_at":"\#(timestamp)","response":"\#(escaped)","done":true}"#
+        sendJSON(context, data: try? jsonEncoder.encode(resp))
     }
 
-    private func sendJSON(_ context: ChannelHandlerContext, _ json: String, status: HTTPResponseStatus = .ok) {
+    // MARK: - /api/ps
+
+    private func handlePs(context: ChannelHandlerContext) {
+        let loaded = server.loadedModels()
+        let models: [RunningModel] = loaded.compactMap { name in
+            guard let entry = ModelManager.modelInfo(for: name) else { return nil }
+            return RunningModel(
+                name: "\(name):latest",
+                model: name,
+                size: entry.size,
+                digest: entry.digest,
+                details: ModelDetails(
+                    format: entry.format,
+                    family: entry.family,
+                    parameterSize: entry.parameterSize,
+                    quantizationLevel: entry.quantizationLevel
+                ),
+                expiresAt: ollamaTimestamp(),
+                sizeVram: entry.size
+            )
+        }
+        let resp = PsResponse(models: models)
+        sendJSON(context, data: try? jsonEncoder.encode(resp))
+    }
+
+    // MARK: - Response Helpers
+
+    private func decodeBody<T: Decodable>(_ type: T.Type, from buffer: ByteBuffer) -> T? {
+        var buf = buffer
+        guard let bytes = buf.readBytes(length: buf.readableBytes) else { return nil }
+        return try? JSONDecoder().decode(type, from: Data(bytes))
+    }
+
+    /// Send a single JSON response with Content-Length
+    private func sendJSON(_ context: ChannelHandlerContext, data: Data?, status: HTTPResponseStatus = .ok) {
+        let bytes = data ?? Data("{}".utf8)
         var headers = HTTPHeaders()
         headers.add(name: "content-type", value: "application/json")
-        headers.add(name: "content-length", value: String(json.utf8.count))
+        headers.add(name: "content-length", value: String(bytes.count))
 
         let head = HTTPResponseHead(version: .http1_1, status: status, headers: headers)
         context.write(wrapOutboundOut(.head(head)), promise: nil)
 
-        var buffer = context.channel.allocator.buffer(capacity: json.utf8.count)
-        buffer.writeString(json)
+        var buffer = context.channel.allocator.buffer(capacity: bytes.count)
+        buffer.writeBytes(bytes)
         context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+        context.write(wrapOutboundOut(.end(nil)), promise: nil)
+        context.flush()
+    }
+
+    private func sendError(_ context: ChannelHandlerContext, status: HTTPResponseStatus, message: String) {
+        struct ErrorBody: Encodable { let error: String }
+        let data = try? jsonEncoder.encode(ErrorBody(error: message))
+        sendJSON(context, data: data, status: status)
+    }
+
+    /// Begin chunked Transfer-Encoding response (for streaming)
+    private func sendChunkedHead(_ context: ChannelHandlerContext) {
+        var headers = HTTPHeaders()
+        headers.add(name: "content-type", value: "application/x-ndjson")
+        headers.add(name: "transfer-encoding", value: "chunked")
+        let head = HTTPResponseHead(version: .http1_1, status: .ok, headers: headers)
+        context.write(wrapOutboundOut(.head(head)), promise: nil)
+        context.flush()
+    }
+
+    /// Write a chunk of data in the streaming response
+    private func sendChunkedBody(_ context: ChannelHandlerContext, data: Data) {
+        var buffer = context.channel.allocator.buffer(capacity: data.count)
+        buffer.writeBytes(data)
+        context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+        context.flush()
+    }
+
+    /// End the chunked response
+    private func sendChunkedEnd(_ context: ChannelHandlerContext) {
         context.write(wrapOutboundOut(.end(nil)), promise: nil)
         context.flush()
     }

@@ -2,80 +2,157 @@ import MLXLLM
 import MLXLMCommon
 import Foundation
 
-/// Manages model loading and inference using mlx-swift-lm
+/// Manages model loading, inference, and lifecycle using mlx-swift-lm
 actor InferenceEngine {
     private var modelContainer: ModelContainer?
+    private var chatSession: ChatSession?
     private let modelPath: String
+    private let modelName: String
 
-    init(modelPath: String) {
+    /// Timestamp when model was last used (for keep_alive expiry)
+    private var lastUsed: Date = Date()
+
+    /// Performance info from the last generation
+    private(set) var lastCompletionInfo: GenerateCompletionInfo?
+
+    /// Load duration in nanoseconds
+    private(set) var loadDurationNs: Int64 = 0
+
+    init(modelPath: String, modelName: String = "unknown") {
         self.modelPath = modelPath
+        self.modelName = modelName
     }
 
-    /// Load the model from disk using LLMModelFactory
+    // MARK: - Model Lifecycle
+
     func loadModel() async throws {
+        let start = DispatchTime.now()
         let config = ModelConfiguration(directory: URL(fileURLWithPath: modelPath))
-        self.modelContainer = try await MLXLLM.LLMModelFactory.shared.loadContainer(configuration: config)
+        let container = try await LLMModelFactory.shared.loadContainer(configuration: config)
+        self.modelContainer = container
+        self.chatSession = ChatSession(container)
+        self.lastUsed = Date()
+        let end = DispatchTime.now()
+        self.loadDurationNs = Int64(end.uptimeNanoseconds - start.uptimeNanoseconds)
     }
 
-    /// Generate text given a prompt
-    func generate(prompt: String, maxTokens: Int = 256, temperature: Float = 0.7) async throws -> String {
+    func isLoaded() -> Bool {
+        modelContainer != nil
+    }
+
+    func unloadModel() {
+        modelContainer = nil
+        chatSession = nil
+        lastCompletionInfo = nil
+    }
+
+    /// Seconds since last inference request
+    func idleTime() -> TimeInterval {
+        Date().timeIntervalSince(lastUsed)
+    }
+
+    // MARK: - Streaming Generation (Primary API)
+
+    /// Stream tokens for a raw prompt. Returns an AsyncThrowingStream of (text, info?) pairs.
+    /// Each yield is a text chunk. The final GenerateCompletionInfo is captured in lastCompletionInfo.
+    func generateStream(
+        prompt: String,
+        maxTokens: Int = 256,
+        temperature: Float = 0.6
+    ) async throws -> AsyncStream<Generation> {
         guard let container = modelContainer else {
             throw InferenceError.modelNotLoaded
         }
+        lastUsed = Date()
 
-        // Prepare input
         let userInput = UserInput(prompt: prompt)
         let input = try await container.prepare(input: userInput)
 
-        // Set parameters
-        var parameters = GenerateParameters(temperature: temperature)
-        parameters.maxTokens = maxTokens
+        let parameters = GenerateParameters(
+            maxTokens: maxTokens,
+            temperature: temperature
+        )
 
-        // Generate via AsyncStream
-        let stream = try await container.generate(input: input, parameters: parameters)
+        return try await container.generate(input: input, parameters: parameters)
+    }
+
+    /// Stream a chat response using ChatSession (multi-turn with history)
+    func chatStream(
+        prompt: String,
+        temperature: Float = 0.6,
+        maxTokens: Int = 256
+    ) async throws -> AsyncThrowingStream<Generation, Error> {
+        guard let session = chatSession else {
+            throw InferenceError.modelNotLoaded
+        }
+        lastUsed = Date()
+        session.generateParameters = GenerateParameters(
+            maxTokens: maxTokens,
+            temperature: temperature
+        )
+        return session.streamDetails(to: prompt, images: [], videos: [])
+    }
+
+    // MARK: - Convenience: Collect Full Response
+
+    func generate(
+        prompt: String,
+        maxTokens: Int = 256,
+        temperature: Float = 0.6
+    ) async throws -> String {
+        let stream = try await generateStream(
+            prompt: prompt,
+            maxTokens: maxTokens,
+            temperature: temperature
+        )
 
         var fullText = ""
         for await generation in stream {
-            if case .chunk(let text) = generation {
+            switch generation {
+            case .chunk(let text):
                 fullText += text
+            case .info(let info):
+                self.lastCompletionInfo = info
+            case .toolCall:
+                break
             }
         }
         return fullText
     }
 
-    /// Stream generated tokens one by one
-    func generateStreaming(
+    /// Chat with full response (convenience)
+    func chat(
         prompt: String,
         maxTokens: Int = 256,
-        temperature: Float = 0.7,
-        onToken: @escaping (String) async -> Void
-    ) async throws {
-        guard let container = modelContainer else {
+        temperature: Float = 0.6
+    ) async throws -> String {
+        guard let session = chatSession else {
             throw InferenceError.modelNotLoaded
         }
-
-        let userInput = UserInput(prompt: prompt)
-        let input = try await container.prepare(input: userInput)
-
-        var parameters = GenerateParameters(temperature: temperature)
-        parameters.maxTokens = maxTokens
-
-        let stream = try await container.generate(input: input, parameters: parameters)
-
-        for await generation in stream {
-            if case .chunk(let text) = generation {
-                await onToken(text)
-            }
-        }
+        lastUsed = Date()
+        session.generateParameters = GenerateParameters(
+            maxTokens: maxTokens,
+            temperature: temperature
+        )
+        return try await session.respond(to: prompt)
     }
 
-    /// Check if model is loaded
-    func isLoaded() -> Bool {
-        return modelContainer != nil
+    /// Clear chat history for a fresh conversation
+    func clearHistory() async {
+        await chatSession?.clear()
     }
 }
 
-enum InferenceError: Error {
+enum InferenceError: Error, LocalizedError {
     case modelNotLoaded
     case generationFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .modelNotLoaded:
+            return "No model is currently loaded"
+        case .generationFailed(let reason):
+            return "Generation failed: \(reason)"
+        }
+    }
 }
