@@ -8,7 +8,7 @@ enum AppleIPaths {
     static let modelsDir = root.appendingPathComponent("models")
     static let cacheDir = root.appendingPathComponent("cache")
     static let modelsJSON = root.appendingPathComponent("models.json")
-    static let configJSON = root.appendingPathComponent("config.json")
+    static let configFile = root.appendingPathComponent("config.json")
 
     /// Ensure all required directories exist. Call once at startup.
     static func ensureDirectories() throws {

@@ -8,12 +8,28 @@ class AppleIServer: @unchecked Sendable {
     let port: Int
     let group: MultiThreadedEventLoopGroup
 
-    /// Currently loaded engines, keyed by model name
-    private var engines: [String: InferenceEngine] = [:]
+    /// Model pool for caching and warmup
+    private let modelPool: ModelPool
 
-    init(port: Int = 11007) throws {
+    /// Models to warm on startup
+    private let warmModels: [(name: String, path: String)]
+
+    init(port: Int = 11007, warmModels: [String] = []) throws {
         self.port = port
         self.group = MultiThreadedEventLoopGroup(numberOfThreads: System.coreCount)
+        self.modelPool = ModelPool(maxCachedModels: 3)
+        self.warmModels = warmModels.compactMap { name in
+            guard let path = ModelManager.resolvePath(for: name) else {
+                print("⚠️ Model '\(name)' not found, skipping")
+                return nil
+            }
+            return (name, path)
+        }
+    }
+
+    /// Warm up pre-configured models before server starts accepting requests
+    func warmup() async throws {
+        try await modelPool.warmup(models: warmModels)
     }
 
     func start() async throws {
@@ -32,23 +48,19 @@ class AppleIServer: @unchecked Sendable {
         try await channel.closeFuture.get()
     }
 
-    /// Get or create an engine for the given model name. Loads lazily.
+    /// Get or create an engine for the given model name. Uses model pool.
     func engine(for modelName: String) async throws -> InferenceEngine {
-        if let existing = engines[modelName], await existing.isLoaded() {
-            return existing
-        }
-        guard let path = ModelManager.resolvePath(for: modelName) else {
-            throw ServerError.modelNotFound(modelName)
-        }
-        let engine = InferenceEngine(modelPath: path, modelName: modelName)
-        try await engine.loadModel()
-        engines[modelName] = engine
-        return engine
+        try await modelPool.get(modelName: modelName)
     }
+
+    /// CloudKit config (optional)
+    var cloudKitConfig: CloudKitHandler.Config?
 
     /// List currently loaded models
     func loadedModels() -> [String] {
-        Array(engines.keys)
+        Task {
+            await modelPool.loadedModels()
+        }.result ?? []
     }
 }
 
