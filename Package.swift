@@ -1,9 +1,9 @@
-// swift-tools-version:5.9
+// swift-tools-version:6.0
 import PackageDescription
 
 let package = Package(
     name: "applei",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("15.0")],
     products: [
         .executable(name: "applei", targets: ["AppleI"])
     ],
@@ -26,7 +26,15 @@ let package = Package(
                 .product(name: "NIOHTTP1", package: "swift-nio"),
             ],
             path: "Sources",
-            exclude: ["Models/GLM4MoELiteFixed.swift"]
+            exclude: ["Models/GLM4MoELiteFixed.swift"],
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ],
+            linkerSettings: [
+                .linkedFramework("CoreML"),
+                .linkedFramework("CoreImage"),
+                .linkedFramework("Vision"),
+            ]
         )
     ]
 )

@@ -28,8 +28,8 @@ class AppleIServer: @unchecked Sendable {
     }
 
     /// Warm up pre-configured models before server starts accepting requests
-    func warmup() async throws {
-        try await modelPool.warmup(models: warmModels)
+    func warmup() async {
+        await modelPool.warmup(models: warmModels)
     }
 
     func start() async throws {
@@ -57,10 +57,8 @@ class AppleIServer: @unchecked Sendable {
     var cloudKitConfig: CloudKitHandler.Config?
 
     /// List currently loaded models
-    func loadedModels() -> [String] {
-        Task {
-            await modelPool.loadedModels()
-        }.result ?? []
+    func loadedModels() async -> [String] {
+        await modelPool.loadedModels()
     }
 }
 
@@ -128,7 +126,7 @@ class HTTPHandler: ChannelInboundHandler, @unchecked Sendable {
             handleShow(context: context)
 
         case (.GET, "/api/ps"):
-            handlePs(context: context)
+            Task { await handlePs(context: context) }
 
         case (.GET, "/api/version"):
             sendJSON(context, data: try? jsonEncoder.encode(["version": "0.1.0"]))
@@ -394,8 +392,8 @@ class HTTPHandler: ChannelInboundHandler, @unchecked Sendable {
 
     // MARK: - /api/ps
 
-    private func handlePs(context: ChannelHandlerContext) {
-        let loaded = server.loadedModels()
+    private func handlePs(context: ChannelHandlerContext) async {
+        let loaded = await server.loadedModels()
         let models: [RunningModel] = loaded.compactMap { name in
             guard let entry = ModelManager.modelInfo(for: name) else { return nil }
             return RunningModel(
