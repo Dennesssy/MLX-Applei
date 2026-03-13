@@ -16,6 +16,7 @@ struct Applei: AsyncParsableCommand {
             ShowCommand.self,
             PsCommand.self,
             TestVisionCommand.self,
+            ModelsCommand.self,
         ]
     )
 }
@@ -51,7 +52,7 @@ struct ServeCommand: AsyncParsableCommand {
         // Warm up models before accepting requests
         if !modelsToWarm.isEmpty {
             print("\n🔥 Warming up models...")
-            try await server.warmup()
+            await server.warmup()
             print()
         }
 
@@ -163,14 +164,11 @@ struct RunCommand: AsyncParsableCommand {
 struct PullCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "pull",
-        abstract: "Download and convert a model to MLX format"
+        abstract: "Download a pre-converted MLX model from HuggingFace"
     )
 
-    @Argument(help: "HuggingFace model ID (e.g., Qwen/Qwen3.5-2B)")
+    @Argument(help: "HuggingFace model ID (e.g., mlx-community/Qwen3-0.6B-4bit)")
     var modelID: String
-
-    @Option(name: .customLong("q-bits"), help: "Quantization bits (4 or 8)")
-    var qBits: Int = 4
 
     @Option(name: .shortAndLong, help: "Local name to register the model as")
     var name: String = ""
@@ -195,52 +193,36 @@ struct PullCommand: AsyncParsableCommand {
         }
 
         let outputPath = AppleIPaths.modelDir(for: resolvedName).path
+        let outputURL = URL(fileURLWithPath: outputPath)
 
-        print("Pulling \(modelID) → \(resolvedName) (\(qBits)-bit MLX)")
-        print("Output: \(outputPath)\n")
+        print("📥 Pulling \(modelID) → \(resolvedName)")
+        print("📁 Output: \(outputPath)\n")
 
-        // Find mlx_lm.convert
-        let mlxConvert = findExecutable("mlx_lm.convert") ?? findExecutable("mlx_lm") ?? "mlx_lm.convert"
+        // Create output directory
+        try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: mlxConvert)
-        process.arguments = [
-            "--hf-path", modelID,
-            "--quantize",
-            "--q-bits", "\(qBits)",
-            "--mlx-path", outputPath
-        ]
-        process.standardOutput = FileHandle.standardOutput
-        process.standardError = FileHandle.standardError
+        // Download from HuggingFace (safetensors format for MLX)
+        let downloader = HuggingFaceDownloader()
+        try await downloader.downloadModel(
+            modelID: modelID,
+            to: outputURL
+        )
 
-        try process.run()
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0 else {
-            print("\nError: conversion failed (exit \(process.terminationStatus))")
-            throw ExitCode.failure
-        }
-
-        // Parse size info from model ID for registry
+        // Parse model info
         let paramSize = parseParamSize(from: modelID)
+        let family = parseFamily(from: modelID)
+        let quantization = parseQuantization(from: modelID)
+
         ModelManager.register(
             name: resolvedName,
             path: outputPath,
-            family: parseFamily(from: modelID),
+            family: family,
             parameterSize: paramSize,
-            quantization: "\(qBits)bit"
+            quantization: quantization
         )
 
-        print("\n✓ Registered '\(resolvedName)' — run with: applei run \(resolvedName)")
-    }
-
-    private func findExecutable(_ name: String) -> String? {
-        let paths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-        for dir in paths {
-            let full = "\(dir)/\(name)"
-            if FileManager.default.isExecutableFile(atPath: full) { return full }
-        }
-        return nil
+        print("\n✓ Registered '\(resolvedName)'")
+        print("▶️  Run with: applei run \(resolvedName)")
     }
 
     private func isValidModelID(_ id: String) -> Bool {
@@ -252,6 +234,7 @@ struct PullCommand: AsyncParsableCommand {
     }
 
     private func parseParamSize(from id: String) -> String {
+        // Extract size from model ID (e.g., "Qwen3-0.6B" → "0.6B")
         let pattern = #"(\d+\.?\d*)[Bb]"#
         if let range = id.range(of: pattern, options: .regularExpression) {
             return String(id[range]).uppercased()
@@ -267,6 +250,73 @@ struct PullCommand: AsyncParsableCommand {
         if lower.contains("gemma") { return "gemma" }
         if lower.contains("glm") { return "glm" }
         return "unknown"
+    }
+
+    private func parseQuantization(from id: String) -> String {
+        let lower = id.lowercased()
+        if lower.contains("4bit") || lower.contains("4-bit") { return "4bit" }
+        if lower.contains("6bit") || lower.contains("6-bit") { return "6bit" }
+        if lower.contains("8bit") || lower.contains("8-bit") { return "8bit" }
+        if lower.contains("bf16") { return "bf16" }
+        return "unknown"
+    }
+}
+
+/// Downloads pre-converted MLX models from HuggingFace
+struct HuggingFaceDownloader {
+    
+    /// Download all files from a HuggingFace MLX model repo
+    func downloadModel(modelID: String, to destination: URL) async throws {
+        let session = URLSession.shared
+        let parts = modelID.split(separator: "/")
+        guard parts.count == 2 else {
+            throw NSError(domain: "Invalid model ID", code: 1)
+        }
+        let owner = String(parts[0])
+        let repo = String(parts[1])
+        
+        // Get file list from HuggingFace API
+        let apiURL = URL(string: "https://huggingface.co/api/models/\(owner)/\(repo)/tree/main")!
+        print("📋 Fetching file list...")
+        
+        let (data, _) = try await session.data(from: apiURL)
+        let files = try JSONDecoder().decode([HFFile].self, from: data)
+        
+        // Download each file
+        for file in files {
+            let isSafetensors = file.path.hasSuffix(".safetensors")
+            let isConfig = file.path == "config.json"
+            let isTokenizer = file.path.hasPrefix("tokenizer")
+            
+            guard file.type == "file" && (isSafetensors || isConfig || isTokenizer) else {
+                continue
+            }
+            
+            let fileURL = destination.appendingPathComponent(file.path)
+            let downloadURL = URL(string: "https://huggingface.co/\(owner)/\(repo)/resolve/main/\(file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)")!
+            
+            print("⬇️  Downloading \(file.path)...")
+            let (fileData, _) = try await session.data(from: downloadURL)
+            try fileData.write(to: fileURL)
+            print("   ✓ \(formatBytes(Int64(fileData.count)))")
+        }
+        
+        print("\n✓ Download complete")
+    }
+    
+    private struct HFFile: Decodable {
+        let path: String
+        let type: String
+    }
+    
+    private func formatBytes(_ bytes: Int64) -> String {
+        if bytes >= 1_000_000_000 {
+            return String(format: "%.1fGB", Double(bytes) / 1e9)
+        } else if bytes >= 1_000_000 {
+            return String(format: "%.0fMB", Double(bytes) / 1e6)
+        } else {
+            return "\(bytes)B"
+        }
     }
 }
 
@@ -393,6 +443,77 @@ struct PsCommand: AsyncParsableCommand {
 
     mutating func run() throws {
         print("No running models. Start the server with `applei serve`.")
+    }
+}
+
+// MARK: - models (curated model list)
+
+struct ModelsCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "models",
+        abstract: "List available pre-converted MLX models"
+    )
+
+    @Flag(name: .long, help: "Show full model details")
+    var verbose: Bool = false
+
+    mutating func run() throws {
+        print("📦 Available Pre-Converted MLX Models\n")
+        print("These models can be downloaded with `applei pull <model-id>`\n")
+
+        let curatedModels: [CuratedModel] = [
+            CuratedModel(
+                id: "mlx-community/Qwen3-0.6B-4bit",
+                name: "qwen3-0.6b",
+                size: "~0.6GB",
+                description: "Fast, lightweight Qwen3 for quick tasks"
+            ),
+            CuratedModel(
+                id: "mlx-community/Qwen3-1.7B-4bit",
+                name: "qwen3-1.7b",
+                size: "~1.7GB",
+                description: "Better quality, still fast"
+            ),
+            CuratedModel(
+                id: "mlx-community/Llama-3.2-1B-4bit",
+                name: "llama-3.2-1b",
+                size: "~1GB",
+                description: "Meta's efficient small model"
+            ),
+            CuratedModel(
+                id: "mlx-community/Llama-3.2-3B-4bit",
+                name: "llama-3.2-3b",
+                size: "~2GB",
+                description: "Better reasoning capability"
+            ),
+            CuratedModel(
+                id: "mlx-community/Mistral-7B-v0.3-4bit",
+                name: "mistral-7b",
+                size: "~4GB",
+                description: "Popular 7B model"
+            ),
+        ]
+
+        for (i, model) in curatedModels.enumerated() {
+            print("\(i + 1). \(model.name)")
+            print("   ID: \(model.id)")
+            print("   Size: \(model.size)")
+            if verbose {
+                print("   \(model.description)")
+            }
+            print()
+        }
+
+        print("Example:")
+        print("  applei pull mlx-community/Qwen3-0.6B-4bit")
+        print("  applei pull mlx-community/Qwen3-0.6B-4bit --name my-qwen")
+    }
+
+    struct CuratedModel {
+        let id: String
+        let name: String
+        let size: String
+        let description: String
     }
 }
 

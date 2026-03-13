@@ -50,6 +50,17 @@ struct ModelManager {
             digest: "",
             modifiedAt: ""
         ),
+        ModelEntry(
+            name: "qwen3.5-0.6b",
+            path: "\(AppleIPaths.modelsDir.path)/qwen3.5-0.6b",
+            format: "mlx",
+            family: "qwen3",
+            parameterSize: "0.6B",
+            quantizationLevel: "4bit",
+            size: 88000000,
+            digest: "",
+            modifiedAt: ""
+        ),
     ]
 
     // MARK: - Public API
