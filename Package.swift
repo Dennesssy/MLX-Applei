@@ -10,7 +10,7 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/ml-explore/mlx-swift.git", from: "0.30.0"),
         .package(url: "https://github.com/ml-explore/mlx-swift-lm.git",
-                 revision: "2c700546340c37f275d23302163701b77c4dcbd9"),
+                 revision: "bc3c20ef4644c86f2b347debcfe1efe4308712a6"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.3.0"),
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.60.0"),
     ],
