@@ -11,6 +11,7 @@ struct Applei: AsyncParsableCommand {
             ServeCommand.self,
             RunCommand.self,
             PullCommand.self,
+            AddCommand.self,
             RmCommand.self,
             ListCommand.self,
             ShowCommand.self,
@@ -319,6 +320,57 @@ struct HuggingFaceDownloader {
         } else {
             return "\(bytes)B"
         }
+    }
+}
+
+// MARK: - rm
+
+// MARK: - add
+
+struct AddCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "add",
+        abstract: "Register a local model directory"
+    )
+
+    @Argument(help: "Path to the local model directory")
+    var path: String
+
+    @Option(name: .shortAndLong, help: "Name to register the model as")
+    var name: String = ""
+
+    @Option(name: .long, help: "Quantization level (e.g. 4bit, 8bit)")
+    var quant: String = ""
+
+    mutating func run() throws {
+        try AppleIPaths.ensureDirectories()
+
+        let resolvedPath = (path as NSString).expandingTildeInPath
+        guard FileManager.default.fileExists(atPath: resolvedPath) else {
+            print("Error: Path not found: \(resolvedPath)")
+            throw ExitCode.failure
+        }
+
+        let dirName = URL(fileURLWithPath: resolvedPath).lastPathComponent
+        let resolvedName = name.isEmpty ? dirName : name
+
+        // Auto-detect quant from directory name if not provided
+        let resolvedQuant: String
+        if !quant.isEmpty {
+            resolvedQuant = quant
+        } else if dirName.contains("4bit") { resolvedQuant = "4bit"
+        } else if dirName.contains("8bit") { resolvedQuant = "8bit"
+        } else if dirName.contains("2bit") { resolvedQuant = "2bit"
+        } else { resolvedQuant = "unknown" }
+
+        ModelManager.register(
+            name: resolvedName,
+            path: resolvedPath,
+            family: "unknown",
+            parameterSize: "unknown",
+            quantization: resolvedQuant
+        )
+        print("✓ Registered '\(resolvedName)' → \(resolvedPath)")
     }
 }
 

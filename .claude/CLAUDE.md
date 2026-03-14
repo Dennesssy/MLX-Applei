@@ -12,106 +12,112 @@ Why:
 
 Correct stack:
 - **HTTP API**: SwiftNIO (primary interface)
-- **Model Loading**: Direct safetensors loading + MLx bindings
-- **Inference**: MLx-Swift C++ layer
-- **CLI**: ArgumentParser calling HTTP API
-- **NOT**: mlx-swift-lm's ChatSession/ChatTemplate
+- **Model Loading**: mlx-swift-lm LLMModelFactory + custom model type registry
+- **Inference**: MLx-Swift C++ layer via MLXLMCommon
+- **CLI**: ArgumentParser
+- **Custom models**: registered via `LLMTypeRegistry.shared.registerModelType(...)`
 
-## Incremental Steps
+## Current Status (March 2026)
 
-### Step 1: Model Loading Test (Current)
-1. Create `Package.swift` with mlx-swift-lm dependency
-2. Create minimal `Sources/main.swift` that loads model
-3. Run: `swift build`
-4. Test: Load glm-4.7-flash-4bit, run simple prompt
-5. **Success**: Model loads and generates text
+### ✅ Completed
+- Steps 1–6: Full CLI + HTTP server working
+- `applei serve` — SwiftNIO HTTP server on port 11007
+- `applei run <model> [prompt]` — interactive REPL or one-shot
+- `applei pull <hf-id>` — download from HuggingFace
+- `applei add <path> --name <name>` — register local model directory
+- `applei rm <name>` — remove from registry
+- `applei list` — show registered models
+- `applei show`, `applei ps` — Ollama-compatible endpoints
+- Model registry at `~/.applei/models.json`
+- ModelPool for pre-warming models
+- Qwen3.5 architecture ported (`qwen3_5` model type)
 
-### Step 2: RunCommand (Interactive Mode)
-1. Add ArgumentParser to Package.swift
-2. Create `RunCommand.swift` with interactive REPL
-3. Support: `applei run glm-flash [prompt]`
-4. Support: Interactive mode with multi-turn conversation
+### Active Models (registered in ~/.applei/models.json)
+| Name | Family | Size | Quant | Path |
+|------|--------|------|-------|------|
+| llama | llama | 713MB | 4bit | /Users/denn/ML/llama-3.2-1b-4bit |
+| qwen3.5 | qwen3_5 | 5.2GB | 8bit | /Users/denn/.applei/models/qwen3.5 |
+| qwen3.5-2b | qwen3_5 | 1.1GB | 4bit | /Users/denn/ML/qwen3.5-2b-4bit |
 
-### Step 3: Model Registry
-1. Create `ModelManager.swift` to track models
-2. Implement `~/.applei/models.json` registry
-3. Create `ListCommand.swift` for `applei list`
-4. Support model aliasing (glm-flash → /Users/denn/ML/glm-4.7-flash-4bit)
+## Running the Binary
 
-### Step 4: HTTP Server (SwiftNIO)
-1. Add swift-nio to Package.swift
-2. Create `AppleIServer.swift` (SwiftNIO bootstrap)
-3. Create `HTTPHandler.swift` (route dispatcher)
-4. Implement `POST /api/generate` endpoint
-5. Support streaming responses
+### Build
+```bash
+swift build
+```
 
-### Step 5: Additional Routes
-1. `POST /api/chat` (conversation)
-2. `GET /api/tags` (list models)
-3. `GET /api/show` (model details)
-4. `POST /api/ps` (running models)
-5. `GET /health` (server status)
+### Metal Shader Setup (required after fresh build)
+MLX needs a compiled `mlx.metallib` colocated with the binary.
+Run once after building (requires Xcode-beta + Metal toolchain):
+```bash
+METAL_DIR=".build/checkouts/mlx-swift/Source/Cmlx/mlx-generated/metal"
+TMP=$(mktemp -d)
+find "$METAL_DIR" -name "*.metal" | while read f; do
+  xcrun -sdk macosx metal -c "$f" -o "$TMP/$(basename $f .metal).air" 2>/dev/null
+done
+xcrun -sdk macosx metallib "$TMP"/*.air -o .build/debug/mlx.metallib
+```
 
-### Step 6: CLI Commands
-1. `ServeCommand` - Start HTTP server
-2. `ShowCommand` - Model details
-3. `PsCommand` - Running models
-4. `CopyCommand` - Clone models
-5. `DeleteCommand` - Remove models
+### Run
+```bash
+.build/debug/applei run qwen3.5 "hello"
+.build/debug/applei serve
+```
 
-### Step 7: Phase 2+ Features
-- Model pull/push
-- Modelfile support
-- Version/tagging system
-- User accounts (Phase 3)
+**Note**: `swift run applei ...` doesn't work — Metal library not found. Always use `.build/debug/applei` directly.
 
-## Success Criteria per Step
-- Step 1: `swift build` succeeds, model loads, generates 10+ tokens
-- Step 2: `applei run glm-flash "hello"` works interactively
-- Step 3: `applei list` shows models, aliases work
-- Step 4: `curl /api/generate` returns streaming JSON
-- Step 5: All core endpoints functional
-- Step 6: CLI parity with Ollama core commands
+### Xcode Setup
+- Xcode-beta installed at `/Applications/Xcode-beta.app`
+- Must run `sudo xcode-select -s /Applications/Xcode-beta.app/Contents/Developer` before Metal compilation
+- Metal toolchain downloaded via `xcodebuild -downloadComponent MetalToolchain`
+- Release build crashes (Swift 6 compiler SIL bug in Tokenizers package) — use debug build
 
-## Key Files Structure (Build as you go)
+## Custom Model Architecture (Qwen3.5)
+
+`Sources/Models/Qwen35.swift` — port of `mlx_lm/models/qwen3_5.py`
+
+Key design:
+- Hybrid: linear (GatedDeltaNet) + full (softmax) attention
+- Layer is linear if `(layerIdx + 1) % full_attention_interval != 0`
+- Full attention layers → `KVCacheSimple`; linear layers → `MambaCache`
+- Weight layout differs from `qwen3_next`: uses separate `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`
+- Registered at startup: `await registerQwen35ModelType()`
+- Config is nested: outer `model_type: "qwen3_5"` wraps `text_config: {...}`
+
+To add a new model type:
+1. Create `Sources/Models/YourModel.swift` (see Qwen35.swift as template)
+2. Add registration call in CLI.swift `run()` methods
+3. File is auto-included by SPM (no Package.swift change needed)
+
+## Key Files
 ```
 iApplei/
-├── Package.swift                  # Step 1
-├── .claude/CLAUDE.md              # This file
+├── Package.swift
+├── .claude/CLAUDE.md              ← this file
 ├── Sources/
-│   ├── main.swift                 # Step 1
-│   ├── Commands/
-│   │   ├── RunCommand.swift       # Step 2
-│   │   ├── ListCommand.swift      # Step 3
-│   │   └── ServeCommand.swift     # Step 4
+│   ├── CLI.swift                  ← all commands
 │   ├── Core/
-│   │   ├── ModelManager.swift     # Step 3
-│   │   └── InferenceEngine.swift  # Step 1
+│   │   ├── InferenceEngine.swift  ← model load + generation
+│   │   ├── ModelManager.swift     ← ~/.applei/models.json registry
+│   │   ├── Config.swift           ← ~/.applei/config.json
+│   │   └── Paths.swift
+│   ├── Models/
+│   │   ├── Qwen35.swift           ← Qwen3.5 architecture (qwen3_5)
+│   │   └── GLM4MoELiteFixed.swift ← excluded from build (WIP)
 │   └── Server/
-│       ├── AppleIServer.swift     # Step 4
-│       ├── HTTPHandler.swift      # Step 4
-│       └── Routes/
-│           ├── GenerateRoute.swift    # Step 4
-│           └── (more routes Step 5)
-└── README.md                      # Maintain as you build
+│       ├── AppleIServer.swift
+│       ├── ModelPool.swift
+│       ├── StreamingResponse.swift
+│       └── CloudKitHandler.swift
 ```
 
-## Model Reference
-- **Path**: `/Users/denn/ML/glm-4.7-flash-4bit/`
-- **Format**: safetensors (4-bit quantized)
-- **Size**: ~16GB
-- **Architecture**: GLM4MoeLiteForCausalLM
-- **Status**: Ready to load
-
 ## Git Workflow
-1. `git init` - Initialize repo
-2. After each step → `git add . && git commit -m "Step N: [description]"`
-3. Keep commits atomic and focused
-4. Reference APPLEI_1TO1_OLLAMA_PARITY.md for full scope
+- Commit after each meaningful feature
+- Branch: `master`
+- Remote: ahead by 6+ commits (not pushed)
 
 ## Notes
-- Focus on working code over perfect architecture
-- Test model loading before building anything else
-- Skip HTTP server until RunCommand works
-- Add error handling incrementally
-- Keep binary size in check (target: <300MB)
+- `swift run applei` fails with Metal error — always use `.build/debug/applei` directly
+- Release build (`-c release`) crashes in Tokenizers — use debug for now
+- Qwen3.5 models output `<think>` blocks (chain-of-thought) — expected behavior
+- glm-flash model path deleted — removed from registry
