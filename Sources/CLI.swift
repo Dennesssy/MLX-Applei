@@ -38,6 +38,7 @@ struct ServeCommand: AsyncParsableCommand {
     mutating func run() async throws {
         try AppleIPaths.ensureDirectories()
         ConfigManager.ensureConfigExists()
+        await registerQwen35ModelType()
 
         // Determine which models to warm
         var modelsToWarm: [String] = []
@@ -80,6 +81,7 @@ struct RunCommand: AsyncParsableCommand {
 
     mutating func run() async throws {
         try AppleIPaths.ensureDirectories()
+        await registerQwen35ModelType()
 
         guard let modelPath = ModelManager.resolvePath(for: model) else {
             print("Error: Model '\(model)' not found. Run `applei list` to see available models.")
@@ -230,7 +232,7 @@ struct PullCommand: AsyncParsableCommand {
     }
 
     private func isValidModelName(_ name: String) -> Bool {
-        name.range(of: #"^[a-zA-Z0-9_-]+$"#, options: .regularExpression) != nil
+        name.range(of: #"^[a-zA-Z0-9_.-]+$"#, options: .regularExpression) != nil
     }
 
     private func parseParamSize(from id: String) -> String {
