@@ -18,6 +18,7 @@ struct Applei: AsyncParsableCommand {
             PsCommand.self,
             TestVisionCommand.self,
             ModelsCommand.self,
+            ConvertCommand.self,
         ]
     )
 }
