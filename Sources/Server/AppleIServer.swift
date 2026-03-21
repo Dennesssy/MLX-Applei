@@ -131,6 +131,13 @@ class HTTPHandler: ChannelInboundHandler, @unchecked Sendable {
         case (.GET, "/api/version"):
             sendJSON(context, data: try? jsonEncoder.encode(["version": "0.1.0"]))
 
+        // OpenAI-compatible endpoints (for pi, LM Studio, etc.)
+        case (.GET, "/v1/models"):
+            handleOpenAIModels(context: context)
+
+        case (.POST, "/v1/chat/completions"):
+            handleOpenAIChat(context: context)
+
         default:
             sendError(context, status: .notFound, message: "not found")
         }
@@ -413,6 +420,135 @@ class HTTPHandler: ChannelInboundHandler, @unchecked Sendable {
         }
         let resp = PsResponse(models: models)
         sendJSON(context, data: try? jsonEncoder.encode(resp))
+    }
+
+    // MARK: - /v1/models (OpenAI compat)
+
+    private func handleOpenAIModels(context: ChannelHandlerContext) {
+        let registry = ModelManager.loadRegistry()
+        struct OAIModel: Encodable {
+            let id: String
+            let object: String = "model"
+            let created: Int = 0
+            let owned_by: String = "applei"
+        }
+        struct OAIModelList: Encodable {
+            let object: String = "list"
+            let data: [OAIModel]
+        }
+        let data = OAIModelList(data: registry.map { OAIModel(id: $0.name) })
+        sendJSON(context, data: try? jsonEncoder.encode(data))
+    }
+
+    // MARK: - /v1/chat/completions (OpenAI compat)
+
+    private func handleOpenAIChat(context: ChannelHandlerContext) {
+        struct OAIMessage: Codable { let role: String; let content: String }
+        struct OAIRequest: Codable {
+            let model: String
+            let messages: [OAIMessage]
+            let stream: Bool?
+            let max_tokens: Int?
+            let temperature: Float?
+        }
+
+        guard let body = requestBody,
+              let req = decodeBody(OAIRequest.self, from: body) else {
+            sendError(context, status: .badRequest, message: "invalid request body")
+            return
+        }
+
+        let server = self.server
+        let wantsStream = req.stream ?? true
+        let modelName = req.model
+        let temperature = req.temperature ?? 0.6
+        let maxTokens = req.max_tokens ?? 256
+        let lastUserMessage = req.messages.last(where: { $0.role == "user" })?.content ?? ""
+        let requestId = "chatcmpl-\(UUID().uuidString)"
+        let created = Int(Date().timeIntervalSince1970)
+
+        Task {
+            do {
+                let engine = try await server.engine(for: modelName)
+                let stream = try await engine.chatStream(
+                    prompt: lastUserMessage,
+                    temperature: temperature,
+                    maxTokens: maxTokens
+                )
+
+                if wantsStream {
+                    var sseHeaders = HTTPHeaders()
+                    sseHeaders.add(name: "content-type", value: "text/event-stream")
+                    sseHeaders.add(name: "cache-control", value: "no-cache")
+                    sseHeaders.add(name: "transfer-encoding", value: "chunked")
+                    let head = HTTPResponseHead(version: .http1_1, status: .ok, headers: sseHeaders)
+                    context.eventLoop.execute {
+                        context.write(self.wrapOutboundOut(.head(head)), promise: nil)
+                        context.flush()
+                    }
+
+                    for try await generation in stream {
+                        switch generation {
+                        case .chunk(let text):
+                            let chunk: [String: Any] = [
+                                "id": requestId,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": modelName,
+                                "choices": [["index": 0, "delta": ["content": text], "finish_reason": NSNull()]]
+                            ]
+                            if let data = try? JSONSerialization.data(withJSONObject: chunk) {
+                                let sse = "data: \(String(data: data, encoding: .utf8)!)\n\n"
+                                context.eventLoop.execute {
+                                    self.sendChunkedBody(context, data: Data(sse.utf8))
+                                }
+                            }
+                        case .info:
+                            let doneChunk: [String: Any] = [
+                                "id": requestId,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": modelName,
+                                "choices": [["index": 0, "delta": [:], "finish_reason": "stop"]]
+                            ]
+                            if let data = try? JSONSerialization.data(withJSONObject: doneChunk) {
+                                let sse = "data: \(String(data: data, encoding: .utf8)!)\n\ndata: [DONE]\n\n"
+                                context.eventLoop.execute {
+                                    self.sendChunkedBody(context, data: Data(sse.utf8))
+                                }
+                            }
+                        case .toolCall:
+                            break
+                        }
+                    }
+                    context.eventLoop.execute { self.sendChunkedEnd(context) }
+
+                } else {
+                    var fullText = ""
+                    for try await generation in stream {
+                        if case .chunk(let text) = generation { fullText += text }
+                    }
+                    let resp: [String: Any] = [
+                        "id": requestId,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": modelName,
+                        "choices": [[
+                            "index": 0,
+                            "message": ["role": "assistant", "content": fullText],
+                            "finish_reason": "stop"
+                        ]],
+                        "usage": ["prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0]
+                    ]
+                    let data = try? JSONSerialization.data(withJSONObject: resp)
+                    context.eventLoop.execute { self.sendJSON(context, data: data) }
+                }
+            } catch {
+                context.eventLoop.execute {
+                    self.sendError(context, status: .internalServerError, message: "\(error)")
+                }
+            }
+        }
     }
 
     // MARK: - Response Helpers

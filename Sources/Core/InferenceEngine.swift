@@ -80,16 +80,16 @@ actor InferenceEngine {
     func chatStream(
         prompt: String,
         temperature: Float = 0.6,
-        maxTokens: Int = 256
+        maxTokens: Int = 256,
+        contextSize: Int? = nil
     ) async throws -> AsyncThrowingStream<Generation, Error> {
         guard let session = chatSession else {
             throw InferenceError.modelNotLoaded
         }
         lastUsed = Date()
-        session.generateParameters = GenerateParameters(
-            maxTokens: maxTokens,
-            temperature: temperature
-        )
+        var params = GenerateParameters(maxTokens: maxTokens, temperature: temperature)
+        params.maxKVSize = contextSize
+        session.generateParameters = params
         return session.streamDetails(to: prompt, images: [], videos: [])
     }
 
@@ -124,16 +124,16 @@ actor InferenceEngine {
     func chat(
         prompt: String,
         maxTokens: Int = 256,
-        temperature: Float = 0.6
+        temperature: Float = 0.6,
+        contextSize: Int? = nil
     ) async throws -> String {
         guard let session = chatSession else {
             throw InferenceError.modelNotLoaded
         }
         lastUsed = Date()
-        session.generateParameters = GenerateParameters(
-            maxTokens: maxTokens,
-            temperature: temperature
-        )
+        var params = GenerateParameters(maxTokens: maxTokens, temperature: temperature)
+        params.maxKVSize = contextSize
+        session.generateParameters = params
         return try await session.respond(to: prompt)
     }
 

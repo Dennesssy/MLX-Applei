@@ -113,14 +113,7 @@ enum Shell {
         let pythonPaths = ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"]
         let pythonExecutable: String
         if command == "python" || command == "python3" {
-            // Find available python
-            for path in pythonPaths {
-                if FileManager.default.fileExists(atPath: path) {
-                    pythonExecutable = path
-                    break
-                }
-            }
-            pythonExecutable = "/usr/bin/python3" // fallback
+            pythonExecutable = pythonPaths.first { FileManager.default.fileExists(atPath: $0) } ?? "/usr/bin/python3"
         } else {
             pythonExecutable = "/usr/bin/\(command)"
         }

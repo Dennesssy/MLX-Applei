@@ -1,118 +1,49 @@
 # AppleI: Ollama for Apple Silicon
 
-**AppleI** is a Swift-native LLM inference server optimized for Apple Silicon using the MLx framework. Run large language models locally with complete Ollama API compatibility.
+**AppleI** is a Swift-native LLM inference server optimized for Apple Silicon using the MLX framework. Run large language models locally with Ollama-compatible and OpenAI-compatible APIs.
+
+## Why AppleI?
+
+- **Swift Native**: Leverages MLX-Swift for optimal Apple Silicon performance
+- **Dual API**: Ollama-compatible + OpenAI-compatible (`/v1/chat/completions`) built in
+- **Privacy First**: All models run locally, no cloud required
+- **Pi Integration**: Works as a local backend for the [pi coding agent](https://github.com/badlogic/pi-mono)
+- **Custom Architectures**: Register new model types without forking
+- **Open Source**: MIT licensed
 
 ## Quick Start
 
 ```bash
+# Build
+swift build
+
+# Compile Metal shaders (required once after each build)
+METAL_DIR=".build/checkouts/mlx-swift/Source/Cmlx/mlx-generated/metal"
+TMP=$(mktemp -d)
+find "$METAL_DIR" -name "*.metal" | while read f; do
+  xcrun -sdk macosx metal -c "$f" -o "$TMP/$(basename $f .metal).air" 2>/dev/null
+done
+xcrun -sdk macosx metallib "$TMP"/*.air -o .build/debug/mlx.metallib
+
+# Pull a model from HuggingFace
+.build/debug/applei pull mlx-community/Qwen3.5-9B-MLX-4bit
+
+# Run one-shot
+.build/debug/applei run Qwen3.5-9B-MLX-4bit "What is machine learning?"
+
 # Start server
-applei serve --port 11007
-
-# Run model interactively
-applei run glm-flash
-
-# List models
-applei list
-
-# API call
-curl -X POST http://localhost:11007/api/generate \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "glm-flash",
-    "prompt": "What is machine learning?",
-    "stream": true
-  }'
+.build/debug/applei serve
 ```
 
-## Why AppleI?
+> **Note**: Always use `.build/debug/applei` directly — `swift run applei` fails because it can't find the Metal library.
 
-- **Swift Native**: Leverages MLx-Swift for optimal Apple Silicon performance
-- **Ollama Compatible**: Drop-in replacement with same CLI and API
-- **Privacy First**: All models run locally, no cloud required
-- **Lightweight**: Minimal dependencies, ~300MB binary
-- **Open Source**: MIT licensed, community-driven
+## Requirements
 
-## Features
-
-### Phase 1: Core Server (MVP)
-- ✅ Local model inference with MLx
-- ✅ Ollama-compatible REST API
-- ✅ Interactive CLI mode
-- ✅ Model registry & management
-- ✅ Streaming responses
-- ✅ SwiftNIO HTTP server
-
-### Phase 2: Full Parity
-- 🔲 Model pull/push from HuggingFace
-- 🔲 Model versioning & tags
-- 🔲 Modelfile format support
-- 🔲 All CLI commands
-- 🔲 Blob API for model distribution
-
-### Phase 3: Community
-- 🔲 User accounts & authentication
-- 🔲 Local model sharing network
-- 🔲 Discord integration
-- 🔲 Web UI dashboard
-
-## CLI Commands
-
-```bash
-applei serve [--port 11007]          # Start HTTP server
-applei run <model> [prompt]          # Interactive or single-prompt inference
-applei list                          # Show downloaded models
-applei show <model>                  # Model details
-applei ps                            # Running models
-applei rm <model>                    # Delete model
-applei cp <src> <dst>                # Copy model
-applei create <name> -f Modelfile    # Create custom model
-applei version                       # Show version
-```
-
-## API Endpoints
-
-### Generate Completion
-```bash
-POST /api/generate
-Content-Type: application/json
-
-{
-  "model": "glm-flash",
-  "prompt": "What is AI?",
-  "stream": true,
-  "temperature": 0.7,
-  "top_p": 0.9
-}
-```
-
-### Chat Completion
-```bash
-POST /api/chat
-Content-Type: application/json
-
-{
-  "model": "glm-flash",
-  "messages": [
-    {"role": "user", "content": "Hello"}
-  ],
-  "stream": true
-}
-```
-
-### List Models
-```bash
-GET /api/tags
-```
-
-### Model Info
-```bash
-GET /api/show?model=glm-flash
-```
-
-### Running Models
-```bash
-POST /api/ps
-```
+- macOS 15+ (Sequoia or later)
+- Apple Silicon Mac (M1, M2, M3, M4)
+- Xcode-beta (for Metal shader compilation)
+- Swift 6.2+
+- ~8–32GB unified memory depending on model size
 
 ## Installation
 
@@ -121,54 +52,250 @@ POST /api/ps
 ```bash
 git clone https://github.com/dennisk1/AppleI.git
 cd AppleI
-
-# Build with xcodebuild (required for Metal shader compilation)
-xcodebuild -scheme applei -destination 'platform=macOS' build
-
-# The binary will be in:
-# ~/Library/Developer/Xcode/DerivedData/AppleI-*/Build/Products/Debug/applei
+swift build
 ```
 
-### Requirements
-- macOS 14+ (Sonoma or later)
-- Apple Silicon Mac (M1, M2, M3, M4)
-- Xcode 15.0+ (for building)
-- ~16GB RAM for models
+### Metal Shader Setup (required after every fresh build)
+
+MLX needs a compiled `mlx.metallib` colocated with the binary. Run once:
+
+```bash
+# Point xcode-select at Xcode-beta if needed
+sudo xcode-select -s /Applications/Xcode-beta.app/Contents/Developer
+
+METAL_DIR=".build/checkouts/mlx-swift/Source/Cmlx/mlx-generated/metal"
+TMP=$(mktemp -d)
+find "$METAL_DIR" -name "*.metal" | while read f; do
+  xcrun -sdk macosx metal -c "$f" -o "$TMP/$(basename $f .metal).air" 2>/dev/null
+done
+xcrun -sdk macosx metallib "$TMP"/*.air -o .build/debug/mlx.metallib
+```
+
+If you forget, `applei run` will detect the missing file and print the exact steps to fix it.
+
+## CLI Commands
+
+```bash
+applei serve [--port 11007]              # Start HTTP server
+applei run <model> [prompt]              # Interactive REPL or one-shot inference
+applei pull <hf-id>                      # Download MLX model from HuggingFace
+applei add <path> --name <name>          # Register local model directory
+applei rm <model>                        # Remove model from registry
+applei list                              # Show all registered models
+applei show                              # Model info (Ollama-compatible)
+applei ps                                # Running models (Ollama-compatible)
+applei models                            # Browse available pre-converted MLX models
+applei convert-command                   # Convert PyTorch model to MLX format
+```
+
+### Run options
+
+```bash
+applei run <model> [prompt]
+  -m, --max-tokens    Max tokens to generate (default: 256)
+  -t, --temperature   Sampling temperature (default: 0.6)
+      --context       KV cache size / context window in tokens (default: 131072 = 128k)
+```
+
+Examples:
+```bash
+# One-shot
+.build/debug/applei run Qwen3.5-9B-MLX-4bit "explain transformers"
+
+# Interactive REPL (omit prompt)
+.build/debug/applei run Qwen3.5-9B-MLX-4bit
+
+# 256k context
+.build/debug/applei run Qwen3.5-9B-MLX-4bit --context 262144 "summarize this document..."
+
+# Lower resource usage
+.build/debug/applei run llama --context 8192 --max-tokens 512 "hello"
+```
+
+## API Endpoints
+
+### Ollama-compatible
+
+#### Generate Completion
+```bash
+POST /api/generate
+Content-Type: application/json
+
+{
+  "model": "Qwen3.5-9B-MLX-4bit",
+  "prompt": "What is machine learning?",
+  "stream": true,
+  "temperature": 0.7,
+  "max_tokens": 512
+}
+```
+
+#### Chat Completion
+```bash
+POST /api/chat
+Content-Type: application/json
+
+{
+  "model": "Qwen3.5-9B-MLX-4bit",
+  "messages": [
+    {"role": "user", "content": "Hello!"}
+  ],
+  "stream": true
+}
+```
+
+#### List Models
+```bash
+GET /api/tags
+```
+
+#### Model Info
+```bash
+POST /api/show
+Content-Type: application/json
+
+{"name": "Qwen3.5-9B-MLX-4bit"}
+```
+
+#### Running Models
+```bash
+GET /api/ps
+```
+
+#### Health Check
+```bash
+GET /health
+```
+
+---
+
+### OpenAI-compatible
+
+#### List Models
+```bash
+GET /v1/models
+```
+
+#### Chat Completions (streaming)
+```bash
+POST /v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "Qwen3.5-9B-MLX-4bit",
+  "messages": [
+    {"role": "user", "content": "Write a Python hello world"}
+  ],
+  "stream": true,
+  "max_tokens": 1024,
+  "temperature": 0.6
+}
+```
+
+Responses follow the OpenAI SSE format (`data: {...}\n\n`). Works with any OpenAI-compatible client, SDK, or tool.
+
+## Pi Coding Agent Integration
+
+AppleI can serve as the local model backend for the [pi coding agent](https://github.com/badlogic/pi-mono):
+
+1. Start the server:
+   ```bash
+   .build/debug/applei serve
+   ```
+
+2. Pi reads `~/.pi/agent/models.json` — created automatically during setup with all registered models pre-configured.
+
+3. Launch pi, then use `/model` to switch to the `applei` provider and select your local model.
+
+All of pi's tools (read, write, edit, bash) work as normal — pi just uses your local model as the brain.
+
+## Model Management
+
+Models are stored in `~/.applei/models/` and tracked in `~/.applei/models.json`.
+
+```bash
+# Download from HuggingFace (MLX format)
+applei pull mlx-community/Qwen3.5-9B-MLX-4bit
+
+# Register a model you already downloaded
+applei add /Users/you/ML/llama-3.2-1b-4bit --name llama
+
+# List registered models
+applei list
+
+# Remove
+applei rm mymodel
+```
+
+### Active Models
+
+| Name | Family | Size | Quant | Notes |
+|------|--------|------|-------|-------|
+| `llama` | llama | 713MB | 4bit | Fast, good for testing |
+| `qwen3.5` | qwen3_5 | 5.2GB | 8bit | Full quality |
+| `qwen3.5-2b` | qwen3_5 | 1.1GB | 4bit | Lightweight |
+| `Qwen3.5-9B-MLX-4bit` | qwen3_5 | ~5.9GB | 4bit | Best balance |
+
+## Supported Architectures
+
+| Architecture | Model type key | Example models |
+|---|---|---|
+| Llama | `llama` | Llama 3.2, Llama 3.1 |
+| Qwen3.5 (hybrid) | `qwen3_5` | Qwen3.5 0.6B–9B |
+| All mlx-swift-lm built-ins | auto | Qwen2.5, Mistral, Phi, Gemma, etc. |
+
+Custom architectures can be added in `Sources/Models/` — see `Qwen35.swift` as a template.
+
+The Qwen3.5 architecture is a hybrid linear/full attention model (GatedDeltaNet + softmax attention) ported from `mlx_lm`. Qwen3.5 models output `<think>` blocks (chain-of-thought) — this is expected behavior.
 
 ## Configuration
 
 Default paths:
 - Models: `~/.applei/models/`
+- Registry: `~/.applei/models.json`
 - Config: `~/.applei/config.json`
-- Cache: `~/.applei/cache/`
+
+Server defaults:
+- Port: `11007`
+- Max cached models in pool: `3`
 
 ## Performance
 
-With glm-4.7-flash (9B parameters):
-- **Load time**: ~2 seconds
-- **Inference speed**: ~50 tokens/second (Apple Silicon M3 Pro)
-- **Memory usage**: ~16GB VRAM
-- **Temperature**: Lower than Ollama (optimized for efficiency)
+Approximate benchmarks on Apple Silicon (M-series):
+
+| Model | Size | Speed | RAM |
+|-------|------|-------|-----|
+| Llama 3.2 1B 4bit | 713MB | ~80 tok/s | ~2GB |
+| Qwen3.5 2B 4bit | 1.1GB | ~50 tok/s | ~3GB |
+| Qwen3.5 9B 4bit | 5.9GB | ~11 tok/s | ~8GB |
+| Qwen3.5 full 8bit | 5.2GB | ~15 tok/s | ~7GB |
+
+Tips:
+- Lower `--context` to reduce KV cache memory (default 128k)
+- Use `--max-tokens` to cap generation length
+- Pre-warm models with `applei serve --warm Qwen3.5-9B-MLX-4bit`
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────┐
-│                    AppleI                        │
-└─────────────────────────────────────────────────┘
-    │                    │                    │
-    ▼                    ▼                    ▼
-┌──────────┐      ┌────────────┐      ┌─────────┐
-│  CLI     │      │  HTTP API  │      │ MLx     │
-│ (Swift   │      │  (SwiftNIO)│      │ Core    │
-│ Parser)  │      │            │      │ (Swift) │
-└──────────┘      └────────────┘      └─────────┘
-    │
-    ├─ Serve
-    ├─ Run
-    ├─ List
-    ├─ Show
-    └─ Manage
+┌─────────────────────────────────────────────────────┐
+│                     AppleI                          │
+└─────────────────────────────────────────────────────┘
+         │                    │                    │
+         ▼                    ▼                    ▼
+   ┌──────────┐      ┌────────────────┐      ┌─────────┐
+   │  CLI     │      │  HTTP Server   │      │  MLX    │
+   │ (Arg-    │      │  (SwiftNIO)    │      │  Swift  │
+   │  Parser) │      │                │      │  Core   │
+   └──────────┘      └────────────────┘      └─────────┘
+         │                    │
+         │            ┌───────┴────────┐
+         │            │                │
+         ▼            ▼                ▼
+    Commands     Ollama API      OpenAI API
+    serve/run    /api/chat       /v1/chat/
+    pull/add     /api/generate   completions
+    list/rm      /api/tags       /v1/models
 ```
 
 ## Project Structure
@@ -177,123 +304,138 @@ With glm-4.7-flash (9B parameters):
 iApplei/
 ├── Package.swift
 ├── README.md
-├── APPLEI_1TO1_OLLAMA_PARITY.md
+├── .claude/CLAUDE.md              ← architecture notes
 ├── Sources/
-│   ├── main.swift
+│   ├── CLI.swift                  ← all commands
 │   ├── Commands/
-│   │   ├── ServeCommand.swift
-│   │   ├── RunCommand.swift
-│   │   └── ...
+│   │   └── ConvertCommand.swift   ← PyTorch → MLX conversion
 │   ├── Core/
-│   │   ├── ModelManager.swift
-│   │   ├── InferenceEngine.swift
-│   │   └── ...
+│   │   ├── InferenceEngine.swift  ← model load + generation
+│   │   ├── ModelManager.swift     ← ~/.applei/models.json registry
+│   │   ├── MetalCheck.swift       ← Metal preflight verification
+│   │   ├── Config.swift           ← ~/.applei/config.json
+│   │   └── Paths.swift
+│   ├── Models/
+│   │   └── Qwen35.swift           ← Qwen3.5 hybrid attention (qwen3_5)
 │   └── Server/
-│       ├── AppleIServer.swift
-│       └── Routes/
-│           ├── GenerateRoute.swift
-│           └── ...
-└── Tests/
-    └── AppleITests.swift
+│       ├── AppleIServer.swift     ← SwiftNIO HTTP + route dispatch
+│       ├── ModelPool.swift        ← model caching + pre-warming
+│       └── StreamingResponse.swift
 ```
 
 ## Development
 
-### Build
+### Build (debug)
 ```bash
 swift build
 ```
 
-### Run
+### Run directly
 ```bash
 .build/debug/applei serve
+.build/debug/applei run Qwen3.5-9B-MLX-4bit "hello"
 ```
 
-### Test
+### Release build
 ```bash
-swift test
+swift build -c release
+# Note: currently crashes in the Tokenizers package (Swift 6 compiler SIL bug
+# under whole-module optimization). Use debug build for now.
+# Workaround: swift build -c release -Xswiftc -Onone
 ```
+
+### Adding a new model architecture
+1. Create `Sources/Models/YourModel.swift` (use `Qwen35.swift` as template)
+2. Add registration call in `CLI.swift` `run()` methods
+3. No `Package.swift` changes needed — SPM auto-includes new files
 
 ## Troubleshooting
 
+**`MLX error: Failed to load the default metallib`**
+Metal shaders not compiled yet. `applei run` will print exact fix commands. Manually:
+```bash
+METAL_DIR=".build/checkouts/mlx-swift/Source/Cmlx/mlx-generated/metal"
+TMP=$(mktemp -d)
+find "$METAL_DIR" -name "*.metal" | while read f; do
+  xcrun -sdk macosx metal -c "$f" -o "$TMP/$(basename $f .metal).air" 2>/dev/null
+done
+xcrun -sdk macosx metallib "$TMP"/*.air -o .build/debug/mlx.metallib
+```
+
+**`xcrun: error: unable to find utility 'metal'`**
+Metal toolchain not installed. Download via Xcode:
+```bash
+xcodebuild -downloadComponent MetalToolchain
+```
+
+**Release build crashes**
+Known Swift 6 compiler SIL bug in Tokenizers under whole-module optimization. Use debug build.
+
 **Model not found**
 ```bash
-applei list              # Check available models
-ls ~/.applei/models/     # Verify files exist
+applei list              # check registered models
+ls ~/.applei/models/     # verify files exist
 ```
 
 **Out of memory**
-- Reduce batch size
-- Use smaller model
-- Close other applications
+- Lower `--context` (try 8192 or 16384)
+- Use a smaller / more quantized model
+- Close other applications using GPU memory
 
 **Slow inference**
-- Check GPU utilization with `gpu_stat`
-- Verify model format (should be safetensors)
-- Profile with `swift build -Xswiftc -O`
-
-## Contributing
-
-Contributions welcome! Areas:
-- Additional model support
-- Performance optimizations
-- New routes/features
-- Documentation
+- Verify Metal library is compiled (GPU not being used otherwise)
+- Use a 4bit quantized model
+- Lower context window
 
 ## Differences from Ollama
 
 | Feature | Ollama | AppleI |
 |---------|--------|--------|
 | Language | Go | Swift |
-| Backend | LLAMA.cpp | MLx |
-| Platform | Cross-platform | macOS only |
-| Port | 11434 | 11007 |
-| Target | Universal | Apple Silicon native |
+| Backend | llama.cpp | MLX (Apple Silicon native) |
+| Platform | Cross-platform | macOS / Apple Silicon only |
+| Default port | 11434 | 11007 |
+| OpenAI compat | via proxy | built-in |
+| Custom architectures | Modelfile | Swift + auto-register |
 
-## Community
+## Contributing
 
-- **GitHub Issues**: Bug reports & feature requests
-- **GitHub Discussions**: Questions & ideas
-- **Discord**: Community chat (coming Phase 3)
-
-## License
-
-MIT - See LICENSE file
-
-## Acknowledgments
-
-- [Ollama](https://ollama.com/) - Inspired the design
-- [MLx](https://ml-explore.github.io/mlx/) - ML framework
-- [Swift](https://swift.org/) - Language & tools
-- [Apple Silicon](https://support.apple.com/en-us/HT211238) - Hardware
-
-## Supported Models
-
-| Model | Alias | Status | Notes |
-|-------|-------|--------|-------|
-| Llama 3.2 1B 4-bit | `llama` | Fast | Recommended for testing |
-| GLM-4.7 Flash 4-bit | `glm-flash` | Slow | MoE architecture, ~3min/token |
-
-### Adding Models
-
-Download MLX-compatible models from HuggingFace (safetensors format) and register in `Sources/Core/ModelManager.swift`.
+Contributions welcome. High-value areas:
+- Additional model architecture ports
+- Performance optimizations (batching, quantization)
+- Modelfile format support
+- Web UI / dashboard
+- Windows / Linux (via MLX port)
 
 ## Status
 
-**Current**: Phase 1 (MVP) - Core functionality working
-**Model Support**: Llama 3.2, GLM-4 MoE Lite
+| Feature | Status |
+|---------|--------|
+| SwiftNIO HTTP server | ✅ |
+| Ollama API (`/api/chat`, `/api/generate`, `/api/tags`) | ✅ |
+| OpenAI API (`/v1/chat/completions`, `/v1/models`) | ✅ |
+| Streaming (SSE + NDJSON) | ✅ |
+| Model registry + `pull`/`add`/`rm` | ✅ |
+| HuggingFace download | ✅ |
+| Chat template | ✅ |
+| 128k context window (configurable) | ✅ |
+| Metal preflight check | ✅ |
+| Pi coding agent integration | ✅ |
+| Qwen3.5 hybrid architecture | ✅ |
+| Model pre-warming | ✅ |
+| Release build | ⚠️ compiler bug workaround needed |
+| Vision / multimodal | 🔲 |
+| Tool calling | 🔲 |
+| Model versioning / tags | 🔲 |
 
-### What Works
-- HTTP server with Ollama-compatible `/api/generate` and `/api/tags`
-- CLI run command for direct inference
-- Model listing and path resolution
-- Streaming token generation
+## License
 
-### Known Limitations
-- GLM-4 MoE models are very slow due to architecture complexity
-- Metal shaders require xcodebuild (not swift build)
-- No model download/pull functionality yet
+MIT
 
----
+## Acknowledgments
 
-For detailed implementation plan, see [APPLEI_1TO1_OLLAMA_PARITY.md](APPLEI_1TO1_OLLAMA_PARITY.md)
+- [Ollama](https://ollama.com/) — inspired the design and API
+- [MLX](https://ml-explore.github.io/mlx/) — Apple Silicon ML framework
+- [mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm) — Swift LLM layer
+- [pi](https://github.com/badlogic/pi-mono) — coding agent integration
+- [HuggingFace](https://huggingface.co/mlx-community) — pre-converted MLX models

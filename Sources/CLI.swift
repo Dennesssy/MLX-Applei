@@ -81,9 +81,20 @@ struct RunCommand: AsyncParsableCommand {
     @Option(name: .shortAndLong, help: "Temperature for sampling")
     var temperature: Float = 0.6
 
+    @Option(name: .customLong("context"), help: "KV cache size in tokens (context window). Default: 131072 (128k)")
+    var contextSize: Int = 131_072
+
     mutating func run() async throws {
         try AppleIPaths.ensureDirectories()
         await registerQwen35ModelType()
+
+        // Metal preflight — fail fast with a clear fix message
+        do {
+            try MetalCheck.verify()
+        } catch {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            throw ExitCode.failure
+        }
 
         guard let modelPath = ModelManager.resolvePath(for: model) else {
             print("Error: Model '\(model)' not found. Run `applei list` to see available models.")
@@ -122,7 +133,8 @@ struct RunCommand: AsyncParsableCommand {
                 let stream = try await engine.chatStream(
                     prompt: line,
                     temperature: temperature,
-                    maxTokens: maxTokens
+                    maxTokens: maxTokens,
+                    contextSize: contextSize
                 )
                 for try await generation in stream {
                     switch generation {
@@ -143,12 +155,13 @@ struct RunCommand: AsyncParsableCommand {
     }
 
     private func streamToStdout(engine: InferenceEngine, prompt: String) async throws {
-        let stream = try await engine.generateStream(
+        let stream = try await engine.chatStream(
             prompt: prompt,
+            temperature: temperature,
             maxTokens: maxTokens,
-            temperature: temperature
+            contextSize: contextSize
         )
-        for await generation in stream {
+        for try await generation in stream {
             switch generation {
             case .chunk(let text):
                 print(text, terminator: "")
