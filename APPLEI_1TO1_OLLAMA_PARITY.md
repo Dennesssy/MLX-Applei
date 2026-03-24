@@ -65,36 +65,43 @@
 
 | Ollama Command | AppleI Command | Implementation | Status |
 |---|---|---|---|
-| `ollama serve [--port 11434]` | `applei serve [--port 11007]` | ServeCommand | ✅ Planned |
-| `ollama run <model>` | `applei run <model> [prompt]` | RunCommand | ✅ Planned |
-| `ollama list` | `applei list` | ListCommand | ✅ Planned |
-| `ollama ps` | `applei ps` | PsCommand | ✅ Planned |
-| `ollama show <model>` | `applei show <model>` | ShowCommand | ✅ Planned |
-| `ollama pull <model>` | `applei pull <model>` | PullCommand | ⏳ Phase 2 |
+| `ollama serve [--port 11434]` | `applei serve [--port 11007]` | ServeCommand | ✅ Done |
+| `ollama run <model>` | `applei run <model> [prompt]` | RunCommand | ✅ Done |
+| `ollama list` | `applei list` | ListCommand | ✅ Done |
+| `ollama ps` | `applei ps` | PsCommand | ✅ Done |
+| `ollama show <model>` | `applei show <model>` | ShowCommand | ✅ Done |
+| `ollama pull <model>` | `applei pull <hf-id>` | PullCommand | ✅ Done |
 | `ollama push <model>` | `applei push <model>` | PushCommand | ⏳ Phase 2 |
-| `ollama cp <src> <dst>` | `applei cp <src> <dst>` | CopyCommand | ✅ Planned |
-| `ollama rm <model>` | `applei rm <model>` | DeleteCommand | ✅ Planned |
+| `ollama cp <src> <dst>` | `applei cp <src> <dst>` | CopyCommand | ⏳ Phase 2 |
+| `ollama rm <model>` | `applei rm <model>` | DeleteCommand | ✅ Done |
 | `ollama create <name> -f Modelfile` | `applei create <name> -f Modelfile` | CreateCommand | ⏳ Phase 2 |
-| `ollama version` | `applei version` | Built-in | ✅ Planned |
+| `ollama version` | `applei version` | Built-in | ✅ Done |
+| `ollama launch <tool>` | `applei launch <tool>` | LaunchCommand | ⏳ Phase 5 |
+| — | `applei add <path> --name <n>` | AddCommand | ✅ Done |
+| — | `applei models` | ModelsCommand | ✅ Done |
+| — | `applei convert-command` | ConvertCommand | ✅ Done |
 
 ### HTTP API Endpoints (Ollama → AppleI)
 
 | Ollama Endpoint | AppleI Endpoint | Format | Streaming | Status |
 |---|---|---|---|---|
-| `POST /api/generate` | `POST /api/generate` | JSON | ✅ Yes | ✅ Planned |
-| `POST /api/chat` | `POST /api/chat` | JSON | ✅ Yes | ✅ Planned |
-| `GET /api/tags` | `GET /api/tags` | JSON | ❌ No | ✅ Planned |
-| `GET /api/show` | `GET /api/show` | JSON | ❌ No | ✅ Planned |
+| `POST /api/generate` | `POST /api/generate` | JSON | ✅ Yes | ✅ Done |
+| `POST /api/chat` | `POST /api/chat` | JSON | ✅ Yes | ✅ Done |
+| `GET /api/tags` | `GET /api/tags` | JSON | ❌ No | ✅ Done |
+| `GET /api/show` | `GET /api/show` | JSON | ❌ No | ✅ Done |
 | `POST /api/create` | `POST /api/create` | JSON | ❌ No | ⏳ Phase 2 |
-| `DELETE /api/delete` | `DELETE /api/delete` | JSON | ❌ No | ✅ Planned |
-| `POST /api/pull` | `POST /api/pull` | JSON | ✅ Yes | ⏳ Phase 2 |
+| `DELETE /api/delete` | `DELETE /api/delete` | JSON | ❌ No | ⏳ Phase 2 |
+| `POST /api/pull` | `POST /api/pull` | JSON | ✅ Yes | ✅ Done |
 | `POST /api/push` | `POST /api/push` | JSON | ✅ Yes | ⏳ Phase 2 |
-| `POST /api/copy` | `POST /api/copy` | JSON | ❌ No | ✅ Planned |
-| `POST /api/ps` | `POST /api/ps` | JSON | ❌ No | ✅ Planned |
-| `GET /api/version` | `GET /api/version` | JSON | ❌ No | ✅ Planned |
+| `POST /api/copy` | `POST /api/copy` | JSON | ❌ No | ⏳ Phase 2 |
+| `GET /api/ps` | `GET /api/ps` | JSON | ❌ No | ✅ Done |
+| `GET /api/version` | `GET /api/version` | JSON | ❌ No | ✅ Done |
 | `POST /api/embed` | `POST /api/embed` | JSON | ❌ No | ⏳ Phase 2 |
 | `HEAD /api/blobs/{digest}` | `HEAD /api/blobs/{digest}` | - | - | ⏳ Phase 2 |
 | `POST /api/blobs/{digest}` | `POST /api/blobs/{digest}` | Binary | - | ⏳ Phase 2 |
+| — | `GET /v1/models` | JSON | ❌ No | ✅ Done (OpenAI compat) |
+| — | `POST /v1/chat/completions` | JSON | ✅ SSE | ✅ Done (OpenAI compat) |
+| — | `POST /v1/messages` | JSON | ✅ SSE | ⏳ Phase 5 (Anthropic compat) |
 
 ### Request/Response Format Parity
 
@@ -360,4 +367,88 @@ sudo cp .build/release/applei /usr/local/bin/
 4. ✅ Build ModelManager + InferenceEngine
 5. ✅ Setup SwiftNIO server + routes
 6. ✅ Test with glm-4.7-flash-4bit model
-7. Push Phase 1 to GitHub
+7. ✅ Push Phase 1 to GitHub
+8. ✅ Add HuggingFace pull, Qwen3.5 architecture, model add/rm
+9. ✅ OpenAI-compat `/v1/chat/completions` + `/v1/models`
+10. ✅ Pi coding agent integration (`~/.pi/agent/models.json`)
+11. ✅ Chat template fix, Metal preflight, 128k context window
+12. ✅ EOS token fix for Qwen3.5 (generation_config.json)
+13. ⏳ Anthropic-compat `/v1/messages` (Phase 5 — enables Claude Code)
+14. ⏳ `applei launch <tool>` command (Phase 5)
+15. ⏳ CLI TUI picker on no-args launch (Phase 5)
+16. ⏳ Backend unification: MLX + SML + CoreML (Phase 6)
+17. ⏳ Fine-tuning pipeline + chat log export (Phase 7)
+
+---
+
+## Phase 5: AI Tool Integration Detail
+
+### `/v1/messages` Anthropic-Compatible Endpoint
+
+**Request** (Claude Code sends this):
+```json
+POST /v1/messages
+{
+  "model": "Qwen3.5-9B-MLX-4bit",
+  "messages": [{"role": "user", "content": "Hello"}],
+  "max_tokens": 1024,
+  "stream": true
+}
+```
+
+**Streaming response** (SSE format):
+```
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_...","type":"message","role":"assistant","content":[]}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+
+event: message_stop
+data: {"type":"message_stop"}
+```
+
+**Usage** (once implemented):
+```bash
+ANTHROPIC_BASE_URL=http://localhost:11007 \
+ANTHROPIC_AUTH_TOKEN=applei \
+claude --model Qwen3.5-9B-MLX-4bit
+```
+
+### `applei launch <tool>` Command
+
+Sets env vars and launches the tool against local server:
+
+```bash
+applei launch claude      # Claude Code → /v1/messages
+applei launch opencode    # OpenCode → /v1/chat/completions
+applei launch codex       # OpenAI Codex → /v1/chat/completions
+applei launch pi          # pi coding agent → /v1/chat/completions
+applei launch continue    # Continue.dev → VS Code
+```
+
+### CLI TUI Picker (no-args launch)
+
+```
+┌─────────────────────────────────────────┐
+│  AppleI  ↑↓ select  Enter run  q quit  │
+├─────────────────────────────────────────┤
+│  MLX Models                             │
+│  ▶ Qwen3.5-9B-MLX-4bit  5.9GB  ~11t/s │
+│    Qwen3.5 (8bit)        5.2GB  ~15t/s │
+│    Qwen3.5-2B (4bit)     1.1GB  ~50t/s │
+│    Qwen2.5-7B (4bit)     4.3GB  ~20t/s │
+│    llama (1B 4bit)       713MB  ~80t/s │
+├─────────────────────────────────────────┤
+│  SML (Apple Intelligence)   [planned]  │
+│  Gateway (API)              [planned]  │
+└─────────────────────────────────────────┘
+```
+
+Error states handled inline:
+- Metal missing → show compile steps, offer to run them
+- Model missing → offer `applei pull <id>`
+- Server down → offer to start it

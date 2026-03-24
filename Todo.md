@@ -19,7 +19,8 @@
 
 ### Critical Fixes Needed
 
-- [ ] Fix `/api/chat` to pass full message history (currently only uses last user message)
+- [x] Fix `/api/chat` to pass full message history (currently only uses last user message) — *fixed via ChatSession, Mar 2026*
+- [x] Fix chat template not applied on one-shot `applei run` — *fixed Mar 2026*
 - [ ] Add request body size limits (no cap = OOM vector)
 - [ ] Validate model names against `[a-zA-Z0-9_-]` pattern (path traversal risk)
 - [ ] Batch NIO flushes instead of per-token syscalls
@@ -166,15 +167,16 @@ curl -s http://localhost:11007/api/chat -d '{"model":"<name>","messages":[{"role
 ## Part 4: Implementation Roadmap
 
 ### Phase 1 -- Critical Fixes (from analysis)
-- [ ] Fix `/api/chat` message history handling
+- [x] Fix `/api/chat` message history handling — *done Mar 2026*
+- [x] Chat template applied on one-shot run — *done Mar 2026*
 - [ ] Add body size limit + model name validation
 - [ ] Batch NIO flushes
 - [ ] Cache model registry in memory
 
 ### Phase 2 -- Model Testing
-- [ ] Download 5 pre-converted models from mlx-community
-- [ ] Register in models.json
-- [ ] Run test matrix against each model
+- [x] Download models from mlx-community (llama, qwen3.5, qwen3.5-2b, Qwen3.5-9B, Qwen2.5-7B)
+- [x] Register in models.json
+- [ ] Run full test matrix against each model
 - [ ] Document tok/s and memory usage per model
 
 ### Phase 3 -- Python Conversion Pipeline
@@ -187,6 +189,55 @@ curl -s http://localhost:11007/api/chat -d '{"model":"<name>","messages":[{"role
 - [ ] Convert one model to CoreML (.mlpackage)
 - [ ] Benchmark CoreML vs MLX performance
 - [ ] Evaluate Neural Engine acceleration on M4+
+
+### Phase 5 -- AI Tool Integration (NEW - Mar 2026)
+**Goal**: `applei serve` works as local backend for Claude Code, OpenCode, Codex, pi, VS Code extensions
+
+#### Anthropic-Compatible Endpoint (`/v1/messages`)
+- [ ] Add `POST /v1/messages` route to `AppleIServer.swift`
+- [ ] SSE format: `event: content_block_delta` / `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}`
+- [ ] Final event: `event: message_stop`
+- [ ] Error format matches Anthropic spec
+- [ ] Non-streaming: `{"content":[{"type":"text","text":"..."}]}`
+- Enables: `ANTHROPIC_BASE_URL=http://localhost:11007 claude --model Qwen3.5-9B-MLX-4bit`
+
+#### `applei launch <tool>` Command
+- [ ] `applei launch claude` — sets env vars + launches Claude Code against local server
+- [ ] `applei launch opencode` — writes `~/.config/opencode/opencode.json` + launches
+- [ ] `applei launch codex` — sets `OPENAI_BASE_URL` + launches
+- [ ] `applei launch pi` — ensures `~/.pi/agent/models.json` is current + launches pi
+- [ ] `applei launch continue` — writes Continue config + opens VS Code
+
+#### CLI Model/Provider Picker TUI (on `applei` with no args)
+- [ ] Arrow-key selector on launch (no args)
+- [ ] Groups: MLX Models / SML (future) / Gateway
+- [ ] Shows model size, family, last used
+- [ ] Enter → drop into interactive REPL with selected model
+- [ ] Error states: model missing, Metal not compiled, server not running
+
+#### UI Error Handling
+- [ ] Metal missing → show exact compile commands inline
+- [ ] Model not found → suggest `applei pull` with HF search
+- [ ] Server not running → offer to start it
+- [ ] OOM / inference failure → suggest smaller model or lower context
+
+### Phase 6 -- Backend Unification (NEW - Mar 2026)
+**Goal**: One `applei` binary routing to MLX, SML, CoreML, Gateway backends
+
+- [ ] Unified model registry with `backend` field (`mlx` | `sml` | `coreml` | `gateway`)
+- [ ] Model prefix notation: `sml:general`, `coreml:my-model`, `gateway:gpt-4o`
+- [ ] SML backend: Apple Intelligence on-device via Foundation Models framework
+  - PATH conflict: old `/usr/local/bin/applei` is the SML CLI (built Feb 10)
+  - Extract SML source, merge into unified binary
+- [ ] CoreML backend: `.mlpackage` inference
+- [ ] Auto-detect backend from model name/path
+- [ ] TUI picker shows all backends grouped
+
+### Phase 7 -- Fine-Tuning Pipeline (NEW - Mar 2026)
+- [ ] `applei export` — convert Claude Code session logs (`~/.claude/projects/`) to JSONL
+- [ ] `applei finetune <model> --data ./train.jsonl` — wrapper around `mlx_lm.lora`
+- [ ] `applei finetune fuse` — merge adapter into base model
+- [ ] Dataset generation loop: use running model to generate training pairs via API
 
 ---
 

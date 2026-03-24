@@ -20,9 +20,12 @@ Correct stack:
 ## Current Status (March 2026)
 
 ### ✅ Completed
-- Steps 1–6: Full CLI + HTTP server working
+- Full CLI + HTTP server working
 - `applei serve` — SwiftNIO HTTP server on port 11007
 - `applei run <model> [prompt]` — interactive REPL or one-shot
+  - `--context` flag (default 131072 = 128k) → `GenerateParameters.maxKVSize`
+  - Metal preflight check with actionable error message
+  - Chat template applied via `ChatSession` (not raw prompt)
 - `applei pull <hf-id>` — download from HuggingFace
 - `applei add <path> --name <name>` — register local model directory
 - `applei rm <name>` — remove from registry
@@ -31,6 +34,9 @@ Correct stack:
 - Model registry at `~/.applei/models.json`
 - ModelPool for pre-warming models
 - Qwen3.5 architecture ported (`qwen3_5` model type)
+- OpenAI-compatible API: `POST /v1/chat/completions`, `GET /v1/models`
+- Pi coding agent integration via `~/.pi/agent/models.json`
+- EOS token fix for Qwen3.5 (generation_config.json)
 
 ### Active Models (registered in ~/.applei/models.json)
 | Name | Family | Size | Quant | Path |
@@ -38,6 +44,14 @@ Correct stack:
 | llama | llama | 713MB | 4bit | /Users/denn/ML/llama-3.2-1b-4bit |
 | qwen3.5 | qwen3_5 | 5.2GB | 8bit | /Users/denn/.applei/models/qwen3.5 |
 | qwen3.5-2b | qwen3_5 | 1.1GB | 4bit | /Users/denn/ML/qwen3.5-2b-4bit |
+| Qwen2.5-7B-Instruct-4bit | qwen2 | 4.3GB | 4bit | /Users/denn/.applei/models/Qwen2.5-7B-Instruct-4bit |
+| Qwen3.5-9B-MLX-4bit | qwen3_5 | 5.9GB | 4bit | /Users/denn/.applei/models/Qwen3.5-9B-MLX-4bit |
+
+### PATH Conflict Note
+There are TWO `applei` binaries:
+- `/usr/local/bin/applei` — old Apple Intelligence CLI (SML/on-device, Feb 10)
+- `.build/debug/applei` — this MLX project (always use this directly)
+Unification of MLX + SML + CoreML backends is planned next.
 
 ## Running the Binary
 
@@ -96,16 +110,19 @@ iApplei/
 ├── .claude/CLAUDE.md              ← this file
 ├── Sources/
 │   ├── CLI.swift                  ← all commands
+│   ├── Commands/
+│   │   └── ConvertCommand.swift   ← PyTorch → MLX conversion
 │   ├── Core/
 │   │   ├── InferenceEngine.swift  ← model load + generation
 │   │   ├── ModelManager.swift     ← ~/.applei/models.json registry
+│   │   ├── MetalCheck.swift       ← Metal preflight verification
 │   │   ├── Config.swift           ← ~/.applei/config.json
 │   │   └── Paths.swift
 │   ├── Models/
 │   │   ├── Qwen35.swift           ← Qwen3.5 architecture (qwen3_5)
 │   │   └── GLM4MoELiteFixed.swift ← excluded from build (WIP)
 │   └── Server/
-│       ├── AppleIServer.swift
+│       ├── AppleIServer.swift     ← Ollama + OpenAI compat routes
 │       ├── ModelPool.swift
 │       ├── StreamingResponse.swift
 │       └── CloudKitHandler.swift

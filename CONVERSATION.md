@@ -51,11 +51,63 @@ Sources/
 │   └── Panels.swift (3-panel layout)
 ```
 
-### Next Steps
+### Next Steps (from Mar 10 session)
 1. Fix Metal library (use xcodebuild)
 2. Build applei browse TUI
 3. Download Qwen3.5-2B-6BIT for testing
 4. Complete GLM-4.7-Flash-MLX download (incomplete at /Users/denn/glm-4.7-flash-mlx)
+
+---
+
+# AppleI Development Session - March 20–24, 2026
+
+## Summary
+
+### Swift Upgrade
+- Upgraded to Swift 6.2.4 — broke release build (same Tokenizers SIL bug, still use debug)
+- Fixed `ConvertCommand.swift` Swift 6.2 compile error (immutable `let` reassignment in loop)
+
+### New Features Shipped
+- **Chat template fix**: one-shot `applei run` now uses `ChatSession` (was raw `UserInput(prompt:)`)
+- **Metal preflight** (`Sources/Core/MetalCheck.swift`): `applei run` checks for `mlx.metallib`, prints exact fix steps if missing
+- **128k context window**: `--context` flag on `applei run`, default 131072, wired to `GenerateParameters.maxKVSize`
+- **OpenAI-compat API**: `POST /v1/chat/completions` + `GET /v1/models` added to `AppleIServer.swift`
+- **Pi coding agent integration**: `~/.pi/agent/models.json` configured with all registered models
+- **EOS token fix**: added `generation_config.json` to Qwen3.5-9B-MLX-4bit with correct token IDs (248044, 248046)
+
+### Models Added
+- `Qwen3.5-9B-MLX-4bit` — 5.9GB, 4bit, ~11 tok/s, trending #1 on mlx-community
+- `Qwen2.5-7B-Instruct-4bit` — 4.3GB, 4bit (pulled during earlier test)
+
+### PATH Conflict Identified
+- `/usr/local/bin/applei` = old Apple Intelligence CLI (SML/on-device, built Feb 10)
+- `.build/debug/applei` = this MLX project
+- Plan: unify both into single binary with `sml:` prefix routing (Phase 6)
+
+### Architecture Vision: Unified Backends
+One `applei` binary routing to:
+- `mlx:` — MLX quantized models (current)
+- `sml:` — Apple Intelligence on-device (Foundation Models framework)
+- `coreml:` — CoreML .mlpackage
+- `gateway:` — external API
+
+### Ollama `ollama launch` Discovery
+Ollama added `ollama launch claude/opencode/codex` — sets env vars to redirect AI tool API calls to local server. AppleI will implement `applei launch <tool>` same way. Requires `/v1/messages` (Anthropic compat) for Claude Code.
+
+### Fine-Tuning Discussion
+- MLX training via `mlx_lm.lora` + JSONL datasets
+- Can use running 9B model to generate training data via API
+- Plan: `applei export` to convert Claude Code session logs → JSONL
+
+### Commits This Session
+- `5c450fa` — Add OpenAI compat API, chat template fix, Metal preflight, context window, pi integration
+
+### Next Steps
+1. Add `POST /v1/messages` Anthropic-compat endpoint → enables `claude --model Qwen3.5-9B-MLX-4bit`
+2. Build `applei launch <tool>` command
+3. Build CLI TUI picker (arrow-key model selector on no-args launch)
+4. Extract SML source from `/usr/local/bin/applei`, merge into unified binary
+5. `applei export` for chat log → JSONL fine-tuning pipeline
 
 ### Commands Reference
 ```bash
