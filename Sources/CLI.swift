@@ -11,14 +11,18 @@ struct Applei: AsyncParsableCommand {
             ServeCommand.self,
             RunCommand.self,
             PullCommand.self,
+            BrowseCommand.self,
             AddCommand.self,
             RmCommand.self,
             ListCommand.self,
             ShowCommand.self,
             PsCommand.self,
+            DoctorCommand.self,
             TestVisionCommand.self,
             ModelsCommand.self,
             ConvertCommand.self,
+            CopyCommand.self,
+            MenuBarCommand.self,
         ]
     )
 }
@@ -31,35 +35,45 @@ struct ServeCommand: AsyncParsableCommand {
     @Option(name: .shortAndLong, help: "Port to listen on")
     var port: Int = 11007
 
-    @Option(name: .customLong("warm"), help: "Comma-separated models to pre-load on startup")
+    @Option(name: .customLong("warm"), help: "Comma-separated models to pre-load (overrides config)")
     var warmModels: String = ""
 
-    @Flag(name: .long, help: "Use warm models from config file")
-    var useConfig: Bool = false
+    @Option(name: .customLong("idle"), help: "Auto-shutdown after N minutes of inactivity (0 to disable)")
+    var idleTimeout: Int = 0
 
     mutating func run() async throws {
         try AppleIPaths.ensureDirectories()
         ConfigManager.ensureConfigExists()
         await registerQwen35ModelType()
 
-        // Determine which models to warm
-        var modelsToWarm: [String] = []
-        if useConfig {
-            modelsToWarm = ConfigManager.warmModels()
-        } else if !warmModels.isEmpty {
+        let missing = ModelManager.refreshRegistry()
+        if missing > 0 {
+            alog("⚠️  \(missing) registered model(s) have missing paths — run `applei list` to review")
+        }
+
+        // Always read warm models from config; --warm overrides
+        var modelsToWarm: [String] = ConfigManager.warmModels()
+        if !warmModels.isEmpty {
             modelsToWarm = warmModels.split(separator: ",").map(String.init)
         }
 
-        let server = try AppleIServer(port: port, warmModels: modelsToWarm)
+        let server = try AppleIServer(
+            port: port,
+            warmModels: modelsToWarm,
+            idleTimeoutMinutes: idleTimeout
+        )
 
         // Warm up models before accepting requests
         if !modelsToWarm.isEmpty {
-            print("\n🔥 Warming up models...")
+            alog("\n🔥 Warming up models...")
             await server.warmup()
-            print()
+            alog()
         }
 
-        print("AppleI server listening on http://localhost:\(port)")
+        alog("AppleI server listening on http://localhost:\(port)")
+        if idleTimeout > 0 {
+            alog("⏰ Auto-shutdown after \(idleTimeout) minutes of inactivity")
+        }
         try await server.start()
     }
 }
@@ -81,8 +95,8 @@ struct RunCommand: AsyncParsableCommand {
     @Option(name: .shortAndLong, help: "Temperature for sampling")
     var temperature: Float = 0.6
 
-    @Option(name: .customLong("context"), help: "KV cache size in tokens (context window). Default: 131072 (128k)")
-    var contextSize: Int = 131_072
+    @Option(name: .customLong("context"), help: "KV cache size in tokens (context window). Default: 32768 (32k)")
+    var contextSize: Int = 32_768
 
     mutating func run() async throws {
         try AppleIPaths.ensureDirectories()
@@ -97,14 +111,27 @@ struct RunCommand: AsyncParsableCommand {
         }
 
         guard let modelPath = ModelManager.resolvePath(for: model) else {
-            print("Error: Model '\(model)' not found. Run `applei list` to see available models.")
+            alog("Error: Model '\(model)' not found. Run `applei list` to see available models.")
             throw ExitCode.failure
         }
 
-        let engine = InferenceEngine(modelPath: modelPath, modelName: model)
+        let entry  = ModelManager.modelInfo(for: model)
+        let backend = entry?.backend ?? ModelManager.detectBackend(at: modelPath)
 
-        print("Loading \(model) from \(modelPath)...")
-        try await engine.loadModel()
+        let engine: AnyEngine
+        switch backend {
+        case "coreml":
+            let tokDir = entry?.tokenizerDir ?? ""
+            let cml = CoreMLTextEngine(modelPath: modelPath, modelName: model, tokenizerDir: tokDir)
+            alog("Loading \(model) [CoreML] from \(modelPath)...")
+            try await cml.loadModel()
+            engine = .coreml(cml)
+        default:
+            let mlx = InferenceEngine(modelPath: modelPath, modelName: model)
+            alog("Loading \(model) [MLX] from \(modelPath)...")
+            try await mlx.loadModel()
+            engine = .mlx(mlx)
+        }
 
         let fullPrompt = prompt.joined(separator: " ")
 
@@ -115,17 +142,17 @@ struct RunCommand: AsyncParsableCommand {
         }
     }
 
-    private func interactiveMode(engine: InferenceEngine) async throws {
-        print("Interactive mode. Type /bye to exit, /clear to reset context.\n")
+    private func interactiveMode(engine: AnyEngine) async throws {
+        alog("Interactive mode. Type /bye to exit, /clear to reset context.\n")
         while true {
-            print(">>> ", terminator: "")
+            alog(">>> ", terminator: "")
             fflush(stdout)
             guard let line = readLine(), !line.isEmpty else { continue }
 
             if line == "/bye" { break }
             if line == "/clear" {
                 await engine.clearHistory()
-                print("Context cleared.\n")
+                alog("Context cleared.\n")
                 continue
             }
 
@@ -139,22 +166,22 @@ struct RunCommand: AsyncParsableCommand {
                 for try await generation in stream {
                     switch generation {
                     case .chunk(let text):
-                        print(text, terminator: "")
+                        alog(text, terminator: "")
                         fflush(stdout)
                     case .info(let info):
-                        print("\n[\(String(format: "%.1f", info.tokensPerSecond)) tok/s]")
+                        alog("\n[\(String(format: "%.1f", info.tokensPerSecond)) tok/s]")
                     case .toolCall:
                         break
                     }
                 }
-                print()
+                alog()
             } catch {
-                print("\nError: \(error)")
+                alog("\nError: \(error)")
             }
         }
     }
 
-    private func streamToStdout(engine: InferenceEngine, prompt: String) async throws {
+    private func streamToStdout(engine: AnyEngine, prompt: String) async throws {
         let stream = try await engine.chatStream(
             prompt: prompt,
             temperature: temperature,
@@ -164,15 +191,15 @@ struct RunCommand: AsyncParsableCommand {
         for try await generation in stream {
             switch generation {
             case .chunk(let text):
-                print(text, terminator: "")
+                alog(text, terminator: "")
                 fflush(stdout)
             case .info(let info):
-                print("\n[\(String(format: "%.1f", info.tokensPerSecond)) tok/s]")
+                alog("\n[\(String(format: "%.1f", info.tokensPerSecond)) tok/s]")
             case .toolCall:
                 break
             }
         }
-        print()
+        alog()
     }
 }
 
@@ -181,7 +208,7 @@ struct RunCommand: AsyncParsableCommand {
 struct PullCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "pull",
-        abstract: "Download a pre-converted MLX model from HuggingFace"
+        abstract: "Download a model from HuggingFace (MLX or CoreML)"
     )
 
     @Argument(help: "HuggingFace model ID (e.g., mlx-community/Qwen3-0.6B-4bit)")
@@ -190,12 +217,16 @@ struct PullCommand: AsyncParsableCommand {
     @Option(name: .shortAndLong, help: "Local name to register the model as")
     var name: String = ""
 
+    @Option(name: .customLong("backend"), help: "Backend type: mlx (default) or coreml")
+    var backend: String = "mlx"
+
     mutating func run() async throws {
         try AppleIPaths.ensureDirectories()
+        await registerQwen35ModelType()
 
         // Validate modelID format
         guard isValidModelID(modelID) else {
-            print("Error: Invalid model ID. Use format: owner/model-name")
+            alog("Error: Invalid model ID. Use format: owner/model-name")
             throw ExitCode.failure
         }
 
@@ -205,24 +236,25 @@ struct PullCommand: AsyncParsableCommand {
 
         // Validate model name
         guard isValidModelName(resolvedName) else {
-            print("Error: Invalid model name. Use only [a-zA-Z0-9_-]")
+            alog("Error: Invalid model name. Use only [a-zA-Z0-9_-]")
             throw ExitCode.failure
         }
 
         let outputPath = AppleIPaths.modelDir(for: resolvedName).path
         let outputURL = URL(fileURLWithPath: outputPath)
 
-        print("📥 Pulling \(modelID) → \(resolvedName)")
-        print("📁 Output: \(outputPath)\n")
+        alog("📥 Pulling \(modelID) → \(resolvedName)")
+        alog("📁 Output: \(outputPath)\n")
 
         // Create output directory
         try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
 
-        // Download from HuggingFace (safetensors format for MLX)
+        // Download from HuggingFace
         let downloader = HuggingFaceDownloader()
         try await downloader.downloadModel(
             modelID: modelID,
-            to: outputURL
+            to: outputURL,
+            backend: backend
         )
 
         // Parse model info
@@ -235,11 +267,63 @@ struct PullCommand: AsyncParsableCommand {
             path: outputPath,
             family: family,
             parameterSize: paramSize,
-            quantization: quantization
+            quantization: quantization,
+            backend: backend
         )
 
-        print("\n✓ Registered '\(resolvedName)'")
-        print("▶️  Run with: applei run \(resolvedName)")
+        alog("\n✓ Registered '\(resolvedName)'")
+
+        // --- Chat template check ---
+        checkChatTemplate(at: outputURL)
+
+        // --- Auto inference speed test ---
+        alog("\n🧪 Running inference test...")
+        do {
+            try MetalCheck.verify()
+            let engine = InferenceEngine(modelPath: outputPath, modelName: resolvedName)
+            try await engine.loadModel()
+            let testPrompt = "Hello, what can you do? Answer in one sentence."
+            let stream = try await engine.chatStream(
+                prompt: testPrompt,
+                temperature: 0.0,
+                maxTokens: 64,
+                contextSize: 4096
+            )
+            var outputTokens = ""
+            var tokensPerSecond: Double = 0
+            for try await generation in stream {
+                switch generation {
+                case .chunk(let text):
+                    outputTokens += text
+                case .info(let info):
+                    tokensPerSecond = info.tokensPerSecond
+                case .toolCall:
+                    break
+                }
+            }
+            alog("   Response: \(outputTokens.trimmingCharacters(in: .whitespacesAndNewlines))")
+            alog("   Speed: \(String(format: "%.1f", tokensPerSecond)) tok/s")
+            ModelManager.recordBenchmark(name: resolvedName, tokensPerSecond: tokensPerSecond)
+        } catch {
+            alog("⚠️  Inference test skipped: \(error.localizedDescription)")
+        }
+
+        alog("\n▶️  Run with: applei run \(resolvedName)")
+    }
+
+    private func checkChatTemplate(at modelDir: URL) {
+        let tokenizerConfigURL = modelDir.appendingPathComponent("tokenizer_config.json")
+        guard let data = try? Data(contentsOf: tokenizerConfigURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            alog("⚠️  Chat template: could not read tokenizer_config.json")
+            return
+        }
+        if let template = json["chat_template"] as? String, !template.isEmpty {
+            alog("✓ Chat template: present")
+        } else {
+            alog("⚠️  Chat template: MISSING — prompts will use raw text format (suboptimal quality)")
+            alog("   Fix: provide a tokenizer_config.json with a 'chat_template' field")
+        }
     }
 
     private func isValidModelID(_ id: String) -> Bool {
@@ -261,11 +345,13 @@ struct PullCommand: AsyncParsableCommand {
 
     private func parseFamily(from id: String) -> String {
         let lower = id.lowercased()
+        if lower.contains("bge") || lower.contains("embed") { return "embedding" }
         if lower.contains("qwen") { return "qwen" }
         if lower.contains("llama") { return "llama" }
         if lower.contains("mistral") { return "mistral" }
         if lower.contains("gemma") { return "gemma" }
         if lower.contains("glm") { return "glm" }
+        if lower.contains("bert") { return "bert" }
         return "unknown"
     }
 
@@ -279,11 +365,11 @@ struct PullCommand: AsyncParsableCommand {
     }
 }
 
-/// Downloads pre-converted MLX models from HuggingFace
+/// Downloads pre-converted MLX or CoreML models from HuggingFace
 struct HuggingFaceDownloader {
-    
-    /// Download all files from a HuggingFace MLX model repo
-    func downloadModel(modelID: String, to destination: URL) async throws {
+
+    /// Download all files from a HuggingFace model repo (MLX .safetensors or CoreML .mlpackage)
+    func downloadModel(modelID: String, to destination: URL, backend: String = "mlx") async throws {
         let session = URLSession.shared
         let parts = modelID.split(separator: "/")
         guard parts.count == 2 else {
@@ -291,34 +377,72 @@ struct HuggingFaceDownloader {
         }
         let owner = String(parts[0])
         let repo = String(parts[1])
-        
-        // Get file list from HuggingFace API
-        let apiURL = URL(string: "https://huggingface.co/api/models/\(owner)/\(repo)/tree/main")!
-        print("📋 Fetching file list...")
-        
-        let (data, _) = try await session.data(from: apiURL)
-        let files = try JSONDecoder().decode([HFFile].self, from: data)
-        
-        // Download each file
-        for file in files {
-            let isSafetensors = file.path.hasSuffix(".safetensors")
-            let isConfig = file.path == "config.json"
-            let isTokenizer = file.path.hasPrefix("tokenizer")
-            
-            guard file.type == "file" && (isSafetensors || isConfig || isTokenizer) else {
-                continue
+
+        alog("📋 Fetching file list...")
+
+        // Recursively fetch all files from HuggingFace API
+        var allFiles: [HFFile] = []
+        try await fetchFilesRecursive(session: session, owner: owner, repo: repo, path: "", into: &allFiles)
+
+        // Determine which files to download based on backend
+        let filesToDownload: [HFFile]
+        if backend == "coreml" {
+            // For CoreML: .mlpackage directory (all files within), config.json, tokenizer
+            filesToDownload = allFiles.filter { file in
+                file.type == "file" && (
+                    file.path.contains(".mlpackage/") ||
+                    file.path == "config.json" ||
+                    file.path.hasPrefix("tokenizer") ||
+                    file.path.hasPrefix("vocab") ||
+                    file.path.hasPrefix("merges.txt")
+                )
             }
-            
+        } else {
+            // For MLX: .safetensors, config.json, tokenizer files
+            filesToDownload = allFiles.filter { file in
+                file.type == "file" && (
+                    file.path.hasSuffix(".safetensors") ||
+                    file.path == "config.json" ||
+                    file.path.hasPrefix("tokenizer") ||
+                    file.path.hasPrefix("vocab") ||
+                    file.path.hasPrefix("merges.txt")
+                )
+            }
+        }
+
+        // Download each file, creating directories as needed
+        for file in filesToDownload {
             let fileURL = destination.appendingPathComponent(file.path)
+
+            // Ensure directory exists
+            let dirURL = fileURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
             let downloadURL = URL(string: "https://huggingface.co/\(owner)/\(repo)/resolve/main/\(file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)")!
-            
-            print("⬇️  Downloading \(file.path)...")
+
+            alog("⬇️  Downloading \(file.path)...")
             let (fileData, _) = try await session.data(from: downloadURL)
             try fileData.write(to: fileURL)
-            print("   ✓ \(formatBytes(Int64(fileData.count)))")
+            alog("   ✓ \(formatBytes(Int64(fileData.count)))")
         }
-        
-        print("\n✓ Download complete")
+
+        alog("\n✓ Download complete")
+    }
+
+    private func fetchFilesRecursive(session: URLSession, owner: String, repo: String, path: String, into files: inout [HFFile]) async throws {
+        let pathSuffix = path.isEmpty ? "" : "/\(path)"
+        let apiURL = URL(string: "https://huggingface.co/api/models/\(owner)/\(repo)/tree/main\(pathSuffix)")!
+
+        let (data, _) = try await session.data(from: apiURL)
+        let items = try JSONDecoder().decode([HFFile].self, from: data)
+
+        for item in items {
+            if item.type == "file" {
+                files.append(item)
+            } else if item.type == "directory" {
+                try await fetchFilesRecursive(session: session, owner: owner, repo: repo, path: item.path, into: &files)
+            }
+        }
     }
     
     private struct HFFile: Decodable {
@@ -347,7 +471,7 @@ struct AddCommand: ParsableCommand {
         abstract: "Register a local model directory"
     )
 
-    @Argument(help: "Path to the local model directory")
+    @Argument(help: "Path to the local model directory or .mlpackage")
     var path: String
 
     @Option(name: .shortAndLong, help: "Name to register the model as")
@@ -356,12 +480,18 @@ struct AddCommand: ParsableCommand {
     @Option(name: .long, help: "Quantization level (e.g. 4bit, 8bit)")
     var quant: String = ""
 
+    @Option(name: .long, help: "Backend: mlx (default) or coreml — auto-detected if omitted")
+    var backend: String = ""
+
+    @Option(name: .long, help: "Path to tokenizer directory (required for CoreML text models)")
+    var tokenizer: String = ""
+
     mutating func run() throws {
         try AppleIPaths.ensureDirectories()
 
         let resolvedPath = (path as NSString).expandingTildeInPath
         guard FileManager.default.fileExists(atPath: resolvedPath) else {
-            print("Error: Path not found: \(resolvedPath)")
+            alog("Error: Path not found: \(resolvedPath)")
             throw ExitCode.failure
         }
 
@@ -377,14 +507,24 @@ struct AddCommand: ParsableCommand {
         } else if dirName.contains("2bit") { resolvedQuant = "2bit"
         } else { resolvedQuant = "unknown" }
 
+        let resolvedBackend  = backend.isEmpty ? nil : backend
+        let resolvedTokenizer = (tokenizer as NSString).expandingTildeInPath
+
         ModelManager.register(
             name: resolvedName,
             path: resolvedPath,
             family: "unknown",
             parameterSize: "unknown",
-            quantization: resolvedQuant
+            quantization: resolvedQuant,
+            backend: resolvedBackend,
+            tokenizerDir: resolvedTokenizer
         )
-        print("✓ Registered '\(resolvedName)' → \(resolvedPath)")
+
+        let detectedBackend = resolvedBackend ?? ModelManager.detectBackend(at: resolvedPath)
+        alog("✓ Registered '\(resolvedName)' [\(detectedBackend)] → \(resolvedPath)")
+        if detectedBackend == "coreml" && resolvedTokenizer.isEmpty {
+            alog("  ⚠️  No tokenizer specified. Add one with: applei add \(resolvedPath) --tokenizer <dir>")
+        }
     }
 }
 
@@ -393,46 +533,62 @@ struct AddCommand: ParsableCommand {
 struct RmCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "rm",
-        abstract: "Remove a model from the registry"
+        abstract: "Remove models from the registry"
     )
 
-    @Argument(help: "Model name to remove")
-    var model: String
+    @Argument(help: "Model names to remove (one or more)")
+    var models: [String]
 
     @Flag(name: .shortAndLong, help: "Also delete model files from disk")
     var deleteFiles: Bool = false
 
     mutating func run() throws {
-        // Validate model name
-        guard model.range(of: #"^[a-zA-Z0-9_-]+$"#, options: .regularExpression) != nil else {
-            print("Error: Invalid model name")
-            throw ExitCode.failure
-        }
-
-        guard let entry = ModelManager.modelInfo(for: model) else {
-            print("Error: Model '\(model)' not found.")
-            throw ExitCode.failure
-        }
-
-        if deleteFiles {
-            // Safety check: only allow deletion from ~/.applei/models/
-            guard entry.path.starts(with: AppleIPaths.modelsDir.path) else {
-                print("Error: Model path outside safe directory")
+        // Validate each model name
+        for model in models {
+            guard model.range(of: #"^[a-zA-Z0-9_.-]+$"#, options: .regularExpression) != nil else {
+                alog("Error: Invalid model name '\(model)'")
                 throw ExitCode.failure
             }
+        }
 
-            let url = URL(fileURLWithPath: entry.path)
-            if FileManager.default.fileExists(atPath: entry.path) {
-                try FileManager.default.removeItem(at: url)
-                print("Deleted files at \(entry.path)")
+        if models.count > 1 {
+            alog("Removing \(models.count) models...")
+        }
+
+        var removedCount = 0
+        var failedCount = 0
+
+        for model in models {
+            guard let entry = ModelManager.modelInfo(for: model) else {
+                alog("⚠️  Model '\(model)' not found, skipping.")
+                failedCount += 1
+                continue
             }
+
+            if deleteFiles {
+                // Safety check: only allow deletion from ~/.applei/models/
+                guard entry.path.starts(with: AppleIPaths.modelsDir.path) else {
+                    alog("⚠️  Model '\(model)' path outside safe directory, skipping files.")
+                    failedCount += 1
+                    continue
+                }
+
+                let url = URL(fileURLWithPath: entry.path)
+                if FileManager.default.fileExists(atPath: entry.path) {
+                    try FileManager.default.removeItem(at: url)
+                    alog("  Deleted files: \(entry.path)")
+                }
+            }
+
+            ModelManager.remove(name: model)
+            alog("  Removed '\(model)' from registry.")
+            if !deleteFiles {
+                alog("  (Files kept at \(entry.path) — use --delete-files to remove)")
+            }
+            removedCount += 1
         }
 
-        ModelManager.remove(name: model)
-        print("Removed '\(model)' from registry.")
-        if !deleteFiles {
-            print("(Files kept at \(entry.path) — use --delete-files to remove)")
-        }
+        alog("\n✅ Complete: \(removedCount) removed, \(failedCount) failed/skipped")
     }
 }
 
@@ -446,24 +602,27 @@ struct ListCommand: AsyncParsableCommand {
         let registry = ModelManager.loadRegistry()
 
         if registry.isEmpty {
-            print("No models found.")
+            alog("No models found.")
             return
         }
 
         let header = "NAME".padding(toLength: 20, withPad: " ", startingAt: 0)
+            + "TYPE".padding(toLength: 8, withPad: " ", startingAt: 0)
             + "FAMILY".padding(toLength: 14, withPad: " ", startingAt: 0)
             + "SIZE".padding(toLength: 10, withPad: " ", startingAt: 0)
             + "QUANT".padding(toLength: 10, withPad: " ", startingAt: 0)
             + "PATH"
-        print(header)
+        alog(header)
         for entry in registry {
             let sizeStr = formatBytes(entry.size)
+            let typeStr = modelType(entry)
             let row = entry.name.padding(toLength: 20, withPad: " ", startingAt: 0)
+                + typeStr.padding(toLength: 8, withPad: " ", startingAt: 0)
                 + entry.family.padding(toLength: 14, withPad: " ", startingAt: 0)
                 + sizeStr.padding(toLength: 10, withPad: " ", startingAt: 0)
                 + entry.quantizationLevel.padding(toLength: 10, withPad: " ", startingAt: 0)
                 + entry.path
-            print(row)
+            alog(row)
         }
     }
 
@@ -475,6 +634,17 @@ struct ListCommand: AsyncParsableCommand {
         } else {
             return "\(bytes)B"
         }
+    }
+
+    private func modelType(_ entry: ModelManager.ModelEntry) -> String {
+        if entry.backend == "coreml" { return "CoreML" }
+        if entry.format.lowercased().contains("mlpackage") || entry.path.hasSuffix(".mlpackage") {
+            return "CoreML"
+        }
+        if entry.format.lowercased().contains("mlmodel") || entry.path.hasSuffix(".mlmodel") {
+            return "CoreML"
+        }
+        return "MLX"
     }
 }
 
@@ -488,19 +658,22 @@ struct ShowCommand: AsyncParsableCommand {
 
     mutating func run() throws {
         guard let entry = ModelManager.modelInfo(for: model) else {
-            print("Error: Model '\(model)' not found.")
+            alog("Error: Model '\(model)' not found.")
             throw ExitCode.failure
         }
 
-        print("  Name:          \(entry.name)")
-        print("  Family:        \(entry.family)")
-        print("  Parameters:    \(entry.parameterSize)")
-        print("  Quantization:  \(entry.quantizationLevel)")
-        print("  Format:        \(entry.format)")
-        print("  Size:          \(entry.size) bytes")
-        print("  Path:          \(entry.path)")
-        print("  Modified:      \(entry.modifiedAt)")
-        print("  Digest:        \(entry.digest)")
+        alog("  Name:          \(entry.name)")
+        alog("  Family:        \(entry.family)")
+        alog("  Parameters:    \(entry.parameterSize)")
+        alog("  Quantization:  \(entry.quantizationLevel)")
+        alog("  Format:        \(entry.format)")
+        alog("  Size:          \(entry.size) bytes")
+        alog("  Path:          \(entry.path)")
+        alog("  Modified:      \(entry.modifiedAt)")
+        alog("  Digest:        \(entry.digest)")
+        if entry.benchmarkTokPerSec > 0 {
+            alog("  Benchmark:     \(String(format: "%.1f", entry.benchmarkTokPerSec)) tok/s")
+        }
     }
 }
 
@@ -510,7 +683,96 @@ struct PsCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(commandName: "ps")
 
     mutating func run() throws {
-        print("No running models. Start the server with `applei serve`.")
+        alog("No running models. Start the server with `applei serve`.")
+    }
+}
+
+// MARK: - doctor
+
+struct DoctorCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "doctor",
+        abstract: "Show device profile, environment checks, and model benchmarks"
+    )
+
+    mutating func run() throws {
+        let divider = String(repeating: "─", count: 52)
+
+        // ── Device ─────────────────────────────────────────────
+        alog("\n  Device")
+        alog("  \(divider)")
+        if let info = DeviceProfile.collect() {
+            let ramStr = String(format: "%.0f GB unified", info.ramGB)
+            let wsStr  = String(format: "%.0f GB working set", info.workingSetGB)
+            let bwMult: Double
+            switch info.performanceLevel {
+            case .entry: bwMult = 1.0
+            case .pro:   bwMult = 1.5
+            case .max:   bwMult = 2.0
+            case .ultra: bwMult = 2.5
+            }
+            let bwEst = info.chipFamily.memoryBandwidthGBs > 0
+                ? Int(Double(info.chipFamily.memoryBandwidthGBs) * bwMult) : 0
+            let bwStr = bwEst > 0 ? "\(bwEst) GB/s (est.)" : "—"
+            let neStr  = info.chipFamily.neuralEngineTOPS > 0
+                ? String(format: "%.0f TOPS", info.chipFamily.neuralEngineTOPS) : "—"
+            alog("  Chip             \(info.chipName)")
+            alog("  Generation       \(info.chipFamily.rawValue) \(info.performanceLevel.rawValue)")
+            alog("  RAM              \(ramStr)")
+            alog("  GPU working set  \(wsStr)")
+            alog("  Memory bandwidth \(bwStr)")
+            alog("  Neural Engine    \(neStr)")
+            alog("  Thermal          \(info.thermalState)")
+            alog("  Batch size (rec) \(info.recommendedBatchSize)")
+        } else {
+            alog("  ⚠️  Could not read Metal device info")
+        }
+
+        // ── Environment ─────────────────────────────────────────
+        alog("\n  Environment")
+        alog("  \(divider)")
+        let checks = MetalCheck.diagnose()
+        for (label, ok, detail) in checks {
+            let icon = ok ? "✓" : "✗"
+            let pad  = label.padding(toLength: 18, withPad: " ", startingAt: 0)
+            alog("  \(icon)  \(pad) \(detail)")
+        }
+
+        // ── Storage ──────────────────────────────────────────────
+        alog("\n  Storage")
+        alog("  \(divider)")
+        if let info = DeviceProfile.collect() {
+            let totalStr = String(format: "%.0f GB", info.storageTotalGB)
+            let freeStr  = String(format: "%.0f GB", info.storageFreeGB)
+            let fsStr    = "\(info.isAPFS ? "APFS" : "HFS+") · \(info.isSSD ? "SSD" : "HDD")"
+            alog("  Total            \(totalStr)   Free  \(freeStr)")
+            alog("  Filesystem       \(fsStr)")
+            alog("  Model capacity   \(info.modelFitRecommendation)")
+        }
+
+        // ── Model Benchmarks ─────────────────────────────────────
+        alog("\n  Model Benchmarks")
+        alog("  \(divider)")
+        let registry = ModelManager.loadRegistry()
+        let hasBenchmarks = registry.contains { $0.benchmarkTokPerSec > 0 }
+        if registry.isEmpty {
+            alog("  No models registered. Run: applei pull <model>")
+        } else {
+            for entry in registry {
+                let tps = entry.benchmarkTokPerSec > 0
+                    ? String(format: "%.1f tok/s", entry.benchmarkTokPerSec)
+                    : "not tested"
+                let name   = entry.name.padding(toLength: 24, withPad: " ", startingAt: 0)
+                let params = entry.parameterSize.padding(toLength: 6, withPad: " ", startingAt: 0)
+                let quant  = entry.quantizationLevel.padding(toLength: 6, withPad: " ", startingAt: 0)
+                let backend = entry.backend.uppercased()
+                alog("  \(name) \(tps.padding(toLength: 14, withPad: " ", startingAt: 0)) \(params) \(quant) \(backend)")
+            }
+            if !hasBenchmarks {
+                alog("\n  Run `applei pull <model>` to auto-benchmark on download.")
+            }
+        }
+        alog()
     }
 }
 
@@ -526,8 +788,8 @@ struct ModelsCommand: AsyncParsableCommand {
     var verbose: Bool = false
 
     mutating func run() throws {
-        print("📦 Available Pre-Converted MLX Models\n")
-        print("These models can be downloaded with `applei pull <model-id>`\n")
+        alog("📦 Available Pre-Converted MLX Models\n")
+        alog("These models can be downloaded with `applei pull <model-id>`\n")
 
         let curatedModels: [CuratedModel] = [
             CuratedModel(
@@ -563,18 +825,18 @@ struct ModelsCommand: AsyncParsableCommand {
         ]
 
         for (i, model) in curatedModels.enumerated() {
-            print("\(i + 1). \(model.name)")
-            print("   ID: \(model.id)")
-            print("   Size: \(model.size)")
+            alog("\(i + 1). \(model.name)")
+            alog("   ID: \(model.id)")
+            alog("   Size: \(model.size)")
             if verbose {
-                print("   \(model.description)")
+                alog("   \(model.description)")
             }
-            print()
+            alog()
         }
 
-        print("Example:")
-        print("  applei pull mlx-community/Qwen3-0.6B-4bit")
-        print("  applei pull mlx-community/Qwen3-0.6B-4bit --name my-qwen")
+        alog("Example:")
+        alog("  applei pull mlx-community/Qwen3-0.6B-4bit")
+        alog("  applei pull mlx-community/Qwen3-0.6B-4bit --name my-qwen")
     }
 
     struct CuratedModel {
@@ -615,33 +877,101 @@ struct TestVisionCommand: AsyncParsableCommand {
     var prompt: String = "Describe this image."
 
     mutating func run() async throws {
-        print("🔍 Vision-to-Text Test Pipeline")
-        print("================================\n")
+        alog("🔍 Vision-to-Text Test Pipeline")
+        alog("================================\n")
 
         // Verify image exists
         guard FileManager.default.fileExists(atPath: imagePath) else {
-            print("❌ Image not found: \(imagePath)")
+            alog("❌ Image not found: \(imagePath)")
             throw ExitCode.failure
         }
-        print("✓ Image: \(imagePath)")
+        alog("✓ Image: \(imagePath)")
 
         // Create pipeline
-        print("Loading models...")
+        alog("Loading models...")
         let pipeline = try VisionToText(
             visionModelPath: visionModel,
             textModelPath: textModel
         )
-        print("✓ Models loaded")
+        alog("✓ Models loaded")
 
         // Run inference
-        print("\nRunning vision encoder...")
+        alog("\nRunning vision encoder...")
         let result = try await pipeline.describeImage(
             imagePath: imagePath,
             prompt: prompt,
             maxTokens: 256
         )
 
-        print("\n📝 Result:\n")
-        print(result)
+        alog("\n📝 Result:\n")
+        alog(result)
     }
+}
+
+// MARK: - menubar
+
+struct MenuBarCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "menubar",
+        abstract: "Launch AppleI with menu bar icon"
+    )
+
+    @Option(name: .shortAndLong, help: "Port to listen on")
+    var port: Int = 11007
+
+    @Option(name: .customLong("idle"), help: "Auto-shutdown after N minutes of inactivity (default: 30, 0 to disable)")
+    var idleTimeout: Int = 30
+
+    @Option(name: .customLong("warm"), help: "Comma-separated models to pre-load on startup")
+    var warmModels: String = ""
+
+    mutating func run() async throws {
+        try AppleIPaths.ensureDirectories()
+        
+        // Initialize menu bar app
+        let menuBarApp = MenuBarApp.shared
+        menuBarApp.start()
+        
+        // Start the server with the specified idle timeout
+        let warmModelsArray = warmModels.split(separator: ",").map(String.init)
+        
+        do {
+            let server = try AppleIServer(
+                port: port,
+                warmModels: warmModelsArray,
+                idleTimeoutMinutes: idleTimeout
+            )
+            
+            // Store reference in menu bar app for control
+            // (In a real implementation, we'd have better state management)
+            
+            alog("Starting AppleI server with menu bar icon...")
+            alog("Idle timeout: \(idleTimeout) minutes")
+            alog("Menu bar icon should appear in the menu bar")
+            alog("Click it to access controls")
+            alog("\nPress Ctrl+C to stop the server and menu bar app\n")
+            
+            // Run server in background
+            Task {
+                do {
+                    try await server.start()
+                } catch {
+                    alog("Server error: \(error)")
+                }
+            }
+            
+            // Keep the menu bar app running
+            // The menu bar runs on the main thread, so we need to keep this task alive
+            runMainLoop()
+            
+        } catch {
+            alog("Failed to start server: \(error)")
+            throw ExitCode.failure
+        }
+    }
+}
+
+// Helper to keep main run loop alive (for menu bar app)
+func runMainLoop() {
+    RunLoop.main.run()
 }
