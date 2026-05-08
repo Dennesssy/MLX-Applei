@@ -98,7 +98,31 @@ struct RunCommand: AsyncParsableCommand {
     @Option(name: .customLong("context"), help: "KV cache size in tokens (context window). Default: 32768 (32k)")
     var contextSize: Int = 32_768
 
+    @Flag(name: .customLong("ondevice"), help: "Route to the SML on-device Apple Intelligence engine (/usr/local/bin/applei) instead of MLX")
+    var onDevice: Bool = false
+
+    @Option(name: .customLong("system"), help: "Custom system instructions (on-device mode only)")
+    var systemPrompt: String = ""
+
     mutating func run() async throws {
+        // --- On-device SML path ---
+        if onDevice {
+            guard OnDeviceEngine.isAvailable() else {
+                fputs("Error: On-device engine not found at \(OnDeviceEngine.binaryPath)\n", stderr)
+                throw ExitCode.failure
+            }
+            let fullPrompt = prompt.joined(separator: " ")
+            let sys: String? = systemPrompt.isEmpty ? nil : systemPrompt
+            alog("🍎 Routing to on-device SML engine...")
+            if fullPrompt.isEmpty {
+                try OnDeviceEngine.interactive(model: model == "ondevice" ? nil : model, systemPrompt: sys)
+            } else {
+                try await OnDeviceEngine.run(prompt: fullPrompt, model: model == "ondevice" ? nil : model, temperature: temperature, systemPrompt: sys)
+            }
+            return
+        }
+
+        // --- MLX / CoreML path ---
         try AppleIPaths.ensureDirectories()
         await registerQwen35ModelType()
 
