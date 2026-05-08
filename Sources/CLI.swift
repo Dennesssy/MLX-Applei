@@ -23,6 +23,7 @@ struct Applei: AsyncParsableCommand {
             ConvertCommand.self,
             CopyCommand.self,
             MenuBarCommand.self,
+            CompletionCommand.self,
         ]
     )
 }
@@ -998,4 +999,120 @@ struct MenuBarCommand: AsyncParsableCommand {
 // Helper to keep main run loop alive (for menu bar app)
 func runMainLoop() {
     RunLoop.main.run()
+}
+
+// MARK: - completion
+
+struct CompletionCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "completion",
+        abstract: "Generate shell completion scripts for zsh/bash"
+    )
+
+    @Argument(help: "Shell type: bash or zsh")
+    var shell: String
+
+    func run() throws {
+        let modelNames = ModelManager.availableModels().joined(separator: " ")
+
+        switch shell.lowercased() {
+        case "zsh":
+            generateZshCompletion(models: modelNames)
+        case "bash":
+            generateBashCompletion(models: modelNames)
+        default:
+            fputs("Error: Unknown shell '\(shell)'. Use 'bash' or 'zsh'.\n", stderr)
+            throw ExitCode.failure
+        }
+    }
+
+    private func generateZshCompletion(models: String) {
+        let completion = """
+        #compdef applei
+
+        _applei_commands() {
+            local commands=(
+                "serve:Start the Ollama-compatible HTTP server"
+                "run:Run a model with a prompt"
+                "pull:Download a model from HuggingFace"
+                "add:Register a local model"
+                "rm:Remove a registered model"
+                "list:Show registered models"
+                "show:Show Ollama-compatible endpoints"
+                "ps:Show running models"
+                "doctor:Check system compatibility"
+                "test-vision:Test vision inference"
+                "models:Manage models"
+                "convert:Convert PyTorch to MLX"
+                "copy:Copy model files"
+                "menubar:Launch with menu bar icon"
+                "completion:Generate shell completions"
+            )
+            _describe 'command' commands
+        }
+
+        _applei_models() {
+            local models=(\(models.split(separator: " ").joined(separator: " ")))
+            _describe 'model' models
+        }
+
+        _applei() {
+            local context state line
+            _arguments \
+                '1: :_applei_commands' \
+                '*::args:->args'
+
+            case "$state" in
+                args)
+                    case ${words[1]} in
+                        run)
+                            _arguments '1: :_applei_models' '--temperature[Sampling temperature (0.0-1.0)]:' '--max-tokens[Max tokens to generate]:' '--context[Context window size]:' '--ondevice[Use on-device SML engine]'
+                            ;;
+                        add)
+                            _arguments '--name[Model name]:' '1:path:_files'
+                            ;;
+                    esac
+                    ;;
+            esac
+        }
+
+        _applei "$@"
+        """
+        print(completion)
+    }
+
+    private func generateBashCompletion(models: String) {
+        let completion = """
+        _applei_completion() {
+            local cur prev words cword
+            COMPREPLY=()
+            cur="${COMP_WORDS[COMP_CWORD]}"
+            prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+            local commands="serve run pull add rm list show ps doctor test-vision models convert copy menubar completion"
+            local models="\(models)"
+
+            if [[ $COMP_CWORD -eq 1 ]]; then
+                COMPREPLY=($(compgen -W "$commands" -- "$cur"))
+            elif [[ "${COMP_WORDS[1]}" == "run" ]]; then
+                if [[ $COMP_CWORD -eq 2 ]]; then
+                    COMPREPLY=($(compgen -W "$models" -- "$cur"))
+                elif [[ "$prev" == "--temperature" || "$prev" == "-t" ]]; then
+                    COMPREPLY=($(compgen -W "0.0 0.5 0.6 0.7 0.8 0.9 1.0" -- "$cur"))
+                elif [[ "$cur" == -* ]]; then
+                    COMPREPLY=($(compgen -W "--temperature --max-tokens --context --ondevice --system" -- "$cur"))
+                fi
+            elif [[ "${COMP_WORDS[1]}" == "add" ]]; then
+                if [[ "$prev" == "--name" ]]; then
+                    return
+                elif [[ "$cur" == -* ]]; then
+                    COMPREPLY=($(compgen -W "--name" -- "$cur"))
+                fi
+            fi
+        }
+
+        complete -o bashdefault -o default -o nospace -F _applei_completion applei
+        """
+        print(completion)
+    }
 }
